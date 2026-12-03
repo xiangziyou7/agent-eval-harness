@@ -1,0 +1,56 @@
+"""Versioned Draft 2020-12 contracts for persisted harness artifacts."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+from ._core import Model, canonical, sha256, write_text
+from .handoff import HandoffAuditReport
+from .mcp_fuzzer import FuzzSuiteResult
+from .mcp_verifier import MCPAuditReport
+from .ood_gate import OODGateResult
+from .registry import EvalRunSnapshot, TrendReport
+from .reliability import ReliabilityReport
+from .trajectory import TrajectoryAuditReport
+
+SCHEMA_VERSION = "1.0.0"
+_MODELS: dict[str, type[Model]] = {
+    "EvalRunSnapshot": EvalRunSnapshot,
+    "FuzzSuiteResult": FuzzSuiteResult,
+    "HandoffAuditReport": HandoffAuditReport,
+    "MCPAuditReport": MCPAuditReport,
+    "OODGateResult": OODGateResult,
+    "ReliabilityReport": ReliabilityReport,
+    "TrajectoryAuditReport": TrajectoryAuditReport,
+    "TrendReport": TrendReport,
+}
+
+
+def export_artifact_schemas() -> dict[str, dict[str, Any]]:
+    result = {}
+    for name, model in sorted(_MODELS.items()):
+        schema = model.model_json_schema(mode="serialization")
+        schema.update(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": name,
+                "x-aeh-schema-version": SCHEMA_VERSION,
+            }
+        )
+        result[name] = json.loads(canonical(schema))
+    return result
+
+
+def write_schema_bundle(output_dir: Path) -> list[Path]:
+    """Return sorted artifact paths followed by the index. Hash the exact UTF-8 files."""
+    paths = []
+    checksums = {}
+    for name, schema in export_artifact_schemas().items():
+        path = output_dir / f"{name}.schema.json"
+        content = canonical(schema) + "\n"
+        write_text(path, content)
+        checksums[path.name] = sha256(content)
+        paths.append(path)
+    index = output_dir / "index.json"
+    write_text(index, canonical({"schema_version": SCHEMA_VERSION, "checksums": checksums}) + "\n")
+    return [*paths, index]

@@ -139,6 +139,7 @@ def test_benchmark_entry_points_and_readme_metrics(tmp_path, monkeypatch, capsys
         "adapters",
         "reliability",
         "handoffs",
+        "otlp",
     }
     assert (
         live["ood"]["manifest_sha256"]
@@ -148,13 +149,17 @@ def test_benchmark_entry_points_and_readme_metrics(tmp_path, monkeypatch, capsys
     assert live["reliability"]["plugin_calls"] == live["reliability"]["stream_count"] == 500
     assert live == report["scenarios"]
     h = live["handoffs"]
+    o = live["otlp"]
+    assert (o["spans"], o["turns"], o["defects"], o["runs"], o["schemas"]) == (2, 4, 0, 6, 8)
+    assert o["drift_rejected"] and o["healthy_passed"] and o["repeat_match"]
+    assert len(o["checksums"]) == 8
     assert h["caught"] == 2 and h["p_two_sided"] == 2 / h["permutations"]
     assert h["mde"] > 0 and h["invalid"] > 0 and h["mismatches"] == 0
     table = benchmark_table(live)
     assert md.split("\n\n")[1] == table
     for name in ("README.md", "README_zh.md"):
         doc = (ROOT / name).read_text(encoding="utf-8")
-        assert "v0.4.0" in doc
+        assert "v1.0.0" in doc
         start = doc.index("| Scenario | Observed result |")
         assert doc[start:].split("\n\n", 1)[0] == table
 
@@ -165,7 +170,7 @@ def test_version_and_exports():
     assert (
         aeh.__version__
         == tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-        == "0.4.0"
+        == "1.0.0"
     )
     assert all(hasattr(aeh, name) for name in aeh.__all__)
     assert aeh.OODGateReport is aeh.OODGateResult
@@ -237,8 +242,9 @@ def test_ood_alias_and_significance_option(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("exit_code,status", [(0, "PASS"), (1, "FAIL"), (2, "ERROR")])
+@pytest.mark.parametrize("command", ["handoffs", "trend", "import-otlp"])
 def test_composite_action_invokes_literal_arguments_and_propagates_status(
-    tmp_path, monkeypatch, exit_code, status
+    tmp_path, monkeypatch, exit_code, status, command
 ):
     action = yaml.safe_load((ROOT / "action.yml").read_text(encoding="utf-8"))
     assert action["runs"]["using"] == "composite"
@@ -256,12 +262,12 @@ def test_composite_action_invokes_literal_arguments_and_propagates_status(
     monkeypatch.setattr(subprocess, "run", run)
     dest = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(dest))
-    monkeypatch.setenv("AEH_COMMAND", "handoffs")
+    monkeypatch.setenv("AEH_COMMAND", command)
     monkeypatch.setenv("AEH_ARGS", json.dumps(["spans with spaces.json", "--json"]))
     step = tmp_path / "evaluate.py"
     step.write_text(evaluate["run"], encoding="utf-8")
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(str(step), run_name="__main__")
-    assert argv[-3:] == ["handoffs", "spans with spaces.json", "--json"]
+    assert argv[-3:] == [command, "spans with spaces.json", "--json"]
     assert argv[:4] == [sys.executable, "-I", "-m", "agent_eval_harness.cli"]
     assert exc.value.code == exit_code and status in dest.read_text()

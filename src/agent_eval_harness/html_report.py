@@ -184,6 +184,28 @@ def _significance_panel(report: PairedSignificanceReport) -> str:
     )
 
 
+def _trend_chart(scores: Sequence[float]) -> str:
+    low, high = min(scores), max(scores)
+    points = []
+    markers = []
+    for index, score in enumerate(scores):
+        x = 20 + 360 * index / max(1, len(scores) - 1)
+        y = 50 if high == low else 80 - 60 * (score - low) / (high - low)
+        points.append(f"{x:.2f},{y:.2f}")
+        markers.append(
+            f'<circle cx="{x:.2f}" cy="{y:.2f}" r="3"><title>Run {index + 1}: '
+            f"{score:.4g}</title></circle>"
+        )
+    return (
+        "<section><h2>Multi-run score trend</h2>"
+        f"<p>{len(scores)} runs, score range {low:.4g} to {high:.4g}, latest {scores[-1]:.4g}</p>"
+        '<svg role="img" aria-label="Mean score by run in append order" viewBox="0 0 400 100">'
+        f'<polyline points="{" ".join(points)}" fill="none" stroke="#146159" stroke-width="2"/>'
+        + "".join(markers)
+        + "</svg></section>"
+    )
+
+
 def render_html_report(
     *,
     trajectory_reports: Sequence[TrajectoryAuditReport] = (),
@@ -199,6 +221,8 @@ def render_html_report(
     title: str = "Agent evaluation audit",
     metadata: Mapping[str, Any] | None = None,
     compaction_chars: tuple[int, int] | None = None,
+    trend_scores: Sequence[float] = (),
+    contract_counts: Mapping[str, int] | None = None,
 ) -> str:
     """Fingerprint the title and displayed evidence, including optional before/after char totals."""
     checks: list[tuple[str, bool, Any]] = []
@@ -247,6 +271,8 @@ def render_html_report(
                 "metadata": info,
                 "compaction_chars": compaction_chars,
                 **({"significance": significance.model_dump()} if significance else {}),
+                **({"trend_scores": list(trend_scores)} if trend_scores else {}),
+                **({"contract_counts": dict(contract_counts)} if contract_counts else {}),
             }
         )
     )
@@ -312,6 +338,10 @@ def render_html_report(
                 },
             )
         )
+    if trend_scores:
+        sections.append(_trend_chart(trend_scores))
+    if contract_counts:
+        sections.append(_bars("OTLP and schema contracts", dict(sorted(contract_counts.items()))))
     if checks:
         sections.append("<h2>Inspection</h2>")
         for label, ok, data in checks:

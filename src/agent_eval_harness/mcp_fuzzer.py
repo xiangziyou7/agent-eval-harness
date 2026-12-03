@@ -7,14 +7,14 @@ from copy import deepcopy
 from itertools import islice
 from typing import Any
 
-from jsonschema import Draft202012Validator, FormatChecker, validators
-from pydantic import field_serializer
+from pydantic import ValidationError, field_serializer
 
 from ._core import Model
 from .mcp_verifier import (
     MCPContractVerifier,
     MCPToolSchema,
     _format_ok,
+    _pattern,
     _resolve,
     _unique_key,
     verify_tool_specs,
@@ -57,23 +57,70 @@ class FuzzSuiteResult(Model):
     failures: list[dict[str, Any]]
 
 
-_Oracle = validators.extend(
-    Draft202012Validator,
-    type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", lambda _, v: type(v) is int),
-)
 _FORMATS = {
     "uuid": "00000000-0000-4000-8000-000000000001",
     "uri": "urn:example:item",
     "email": "a@example.invalid",
     "date-time": "2000-01-01T00:00:00Z",
 }
-_checker = FormatChecker(formats=[])
-for _kind in _FORMATS:
 
-    def _check_format(value: Any, kind: str = _kind) -> bool:
-        return not isinstance(value, str) or _format_ok(kind, value)
 
-    _checker.checks(_kind)(_check_format)
+def _accepts(node: Any, value: Any) -> bool:
+    """Independent predicate over the preflighted, inlined MCP schema subset."""
+    if isinstance(node, bool):
+        return node
+    if "type" in node:
+        types = node["type"] if isinstance(node["type"], list) else [node["type"]]
+        kind = {
+            str: "string",
+            bool: "boolean",
+            int: "integer",
+            float: "number",
+            list: "array",
+            dict: "object",
+            type(None): "null",
+        }[type(value)]
+        if kind not in types and not (kind == "integer" and "number" in types):
+            return False
+    if "const" in node and _unique_key(node["const"]) != _unique_key(value):
+        return False
+    if "enum" in node and all(_unique_key(x) != _unique_key(value) for x in node["enum"]):
+        return False
+    if not all(_accepts(s, value) for s in node.get("allOf", [])):
+        return False
+    if "anyOf" in node and not any(_accepts(s, value) for s in node["anyOf"]):
+        return False
+    if "oneOf" in node and sum(_accepts(s, value) for s in node["oneOf"]) != 1:
+        return False
+    if isinstance(value, dict):
+        props = node.get("properties", {})
+        extra = node.get("additionalProperties", True)
+        return value.keys() >= set(node.get("required", [])) and all(
+            _accepts(props.get(k, extra), v) for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return (
+            node.get("minItems", 0) <= len(value) <= node.get("maxItems", len(value))
+            and (not node.get("uniqueItems") or len(set(map(_unique_key, value))) == len(value))
+            and all(_accepts(node.get("items", True), x) for x in value)
+        )
+    if isinstance(value, str):
+        if "pattern" in node:
+            try:
+                _pattern(node["pattern"]).validate_python(value)
+            except ValidationError:
+                return False
+        return node.get("minLength", 0) <= len(value) <= node.get(
+            "maxLength", len(value)
+        ) and _format_ok(node.get("format", ""), value)
+    if type(value) in (int, float):
+        return bool(
+            node.get("minimum", value) <= value <= node.get("maximum", value)
+            and node.get("exclusiveMinimum", -math.inf)
+            < value
+            < node.get("exclusiveMaximum", math.inf)
+        )
+    return True
 
 
 def _inline(node: Any, root: dict[str, Any]) -> Any:
@@ -149,10 +196,9 @@ def _bounded_length(n: int) -> int:
 def _values(
     node: Any, full: bool, *, object_only: bool = False, variety: int = 64
 ) -> Iterator[Any]:
-    oracle = _Oracle(node, format_checker=_checker)
     for parts in _variants(node):
         for value in _candidates(parts, full, object_only, variety):
-            if (not object_only or isinstance(value, dict)) and oracle.is_valid(value):
+            if (not object_only or isinstance(value, dict)) and _accepts(node, value):
                 yield value
 
 
@@ -368,7 +414,6 @@ class MCPContractFuzzer:
         if not report.passed:
             raise ValueError(f"invalid tool schema: {report.violations[0].code}")
         node = _inline(schema.input_schema, schema.input_schema)
-        oracle = _Oracle(node, format_checker=_checker)
         cases: list[FuzzCase] = []
 
         def add(kind: str, args: dict[str, Any], valid: bool, field: str | None = None) -> None:
@@ -392,7 +437,7 @@ class MCPContractFuzzer:
                 return cases
         seen = set()
         for kind, field, args in _mutations(node, cases[-1].arguments, random.Random(self.seed)):
-            valid = kind != "non_finite" and oracle.is_valid(args)
+            valid = kind != "non_finite" and _accepts(node, args)
             if valid and kind != "control_character":
                 continue
             # A single wrong type suffices for each field. Other probes may exercise

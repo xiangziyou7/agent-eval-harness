@@ -100,12 +100,15 @@ def test_benchmark_report_cli(tmp_path):
     html = out.read_bytes()
     assert main(args) == 0 and out.read_bytes() == html
     page = Page(html.decode())
-    assert page.tags.count("polyline") == 2
-    assert page.tags.count("details") > 10 and page.tags.count("circle") == 3
+    assert page.tags.count("polyline") == 3
+    assert page.tags.count("details") > 10 and page.tags.count("circle") == 9
+    assert "script" not in page.tags and b"://" not in html
     text = "".join(page.content)
     for label in [
         "Offline benchmark / PASS",
         "Multi-trial reliability",
+        "Multi-run score trend",
+        "OTLP and schema contracts",
         "Multi-agent handoff DAG",
         "Paired permutation significance and MDE",
         "80% power MDE",
@@ -153,6 +156,22 @@ def test_report_cli_combines_evidence_and_renders_failed_checks(tmp_path):
     )
     html = out.read_text(encoding="utf-8")
     assert "ORPHAN_TOOL_RESULT" in html and "UNKNOWN_TOOL" in html and "Divergences" in html
+
+
+def test_trend_cards_bind_scores_and_escape_contract_labels():
+    scores = [0.8, 0.795, 0.79]
+    counts = {"Spans": 2, INJECTION: 8}
+    page = render_html_report(trend_scores=scores, contract_counts=counts)
+    assert page == render_html_report(
+        trend_scores=scores, contract_counts=dict(reversed(counts.items()))
+    )
+    assert "script" not in Page(page).tags and escape(INJECTION, quote=True) in page
+    assert "Run 3: 0.79" in page
+    pattern = r"Report SHA-256 <code>([0-9a-f]{64})"
+    fingerprint = re.search(pattern, page)[1]
+    for history, totals in [(scores[::-1], counts), (scores, counts | {"Spans": 3})]:
+        changed = render_html_report(trend_scores=history, contract_counts=totals)
+        assert re.search(pattern, changed)[1] != fingerprint
 
 
 @pytest.mark.parametrize(

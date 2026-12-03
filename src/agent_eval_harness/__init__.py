@@ -40,6 +40,7 @@ from .mcp_fuzzer import FuzzCase, FuzzSuiteResult, MCPContractFuzzer
 from .mcp_verifier import (
     ContractReport,
     ContractViolation,
+    MCPAuditReport,
     MCPContractVerifier,
     MCPInvocation,
     MCPToolSchema,
@@ -65,6 +66,8 @@ from .ood_gate import (
     evaluate_ood_gate,
     render_markdown_report,
 )
+from .otlp import from_otlp_json
+from .registry import EvalRunRegistry, EvalRunSnapshot, TrendAlert, TrendReport
 from .reliability import (
     ReliabilityGateConfig,
     ReliabilityReport,
@@ -89,6 +92,7 @@ from .replay import (
     ReplayTape,
     ReplayToolProxy,
 )
+from .schemas import SCHEMA_VERSION, export_artifact_schemas, write_schema_bundle
 from .streaming import (
     MCPInvocationRule,
     RuleRegistry,
@@ -103,6 +107,7 @@ from .trajectory import (
     ToolResult,
     Trajectory,
     TrajectoryAuditReport,
+    TrajectoryTurn,
     Turn,
     compact_trajectory,
     from_anthropic_messages,
@@ -111,9 +116,10 @@ from .trajectory import (
     verify_trajectory_integrity,
 )
 
-__version__ = "0.4.0"
+__version__ = "1.0.0"
 
 __all__ = [
+    "SCHEMA_VERSION",
     "AgentSpan",
     "BootstrapCI",
     "BudgetExceededError",
@@ -125,6 +131,8 @@ __all__ = [
     "ContractViolation",
     "DivergenceKind",
     "EvalRecord",
+    "EvalRunRegistry",
+    "EvalRunSnapshot",
     "ExecutionBudget",
     "FaultRule",
     "FuzzCase",
@@ -137,6 +145,7 @@ __all__ = [
     "InjectedFault",
     "IntegrityViolation",
     "LoopOscillationError",
+    "MCPAuditReport",
     "MCPContractFuzzer",
     "MCPContractVerifier",
     "MCPInvocation",
@@ -178,6 +187,9 @@ __all__ = [
     "TrajectoryAuditReport",
     "TrajectoryDiffReport",
     "TrajectoryRule",
+    "TrajectoryTurn",
+    "TrendAlert",
+    "TrendReport",
     "TrialRecord",
     "Turn",
     "VerifierScore",
@@ -190,12 +202,14 @@ __all__ = [
     "diff_trajectory_pairs",
     "evaluate_ood_gate",
     "evaluate_reliability",
+    "export_artifact_schemas",
     "from_anthropic_messages",
     "from_inspect_ai_sample",
     "from_langgraph_state",
     "from_mcp_jsonrpc_log",
     "from_openai_messages",
     "from_openai_responses",
+    "from_otlp_json",
     "iter_trajectory_jsonl",
     "load_trajectory_jsonl",
     "load_trial_records_jsonl",
@@ -207,4 +221,5 @@ __all__ = [
     "verify_invocation",
     "verify_tool_specs",
     "verify_trajectory_integrity",
+    "write_schema_bundle",
 ]

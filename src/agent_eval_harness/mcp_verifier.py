@@ -52,6 +52,8 @@ class ContractReport(Model):
     invocations_checked: int
 
 
+MCPAuditReport = ContractReport
+
 _TYPES = {"null", "string", "integer", "number", "boolean", "array", "object"}
 _UNSUPPORTED = {
     "$dynamicRef",

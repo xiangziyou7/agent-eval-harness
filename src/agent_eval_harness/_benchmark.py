@@ -1,8 +1,10 @@
 """Deterministic fixtures shared by the installed CLI and the source-tree runner."""
 
+import json
 from collections.abc import Sequence
 from math import isclose
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from ._core import canonical, sha256, write_text
@@ -44,6 +46,8 @@ from .ood_gate import (
     compute_paired_significance,
     evaluate_ood_gate,
 )
+from .otlp import from_otlp_json
+from .registry import EvalRunRegistry, EvalRunSnapshot
 from .reliability import ReliabilityGateConfig, ReliabilityReport, TrialRecord, evaluate_reliability
 from .replay import (
     FaultRule,
@@ -53,6 +57,7 @@ from .replay import (
     ReplayReport,
     ReplayToolProxy,
 )
+from .schemas import write_schema_bundle
 from .streaming import RuleRegistry, stream_audit_jsonl
 from .trajectory import (
     IntegrityViolation,
@@ -665,6 +670,102 @@ def _handoffs() -> tuple[
     )
 
 
+def _otlp_payload() -> dict[str, Any]:
+    root = {
+        "spanId": "0000000000000001",
+        "name": "planner",
+        "startTimeUnixNano": "1000000",
+        "endTimeUnixNano": "5000000",
+        "attributes": [
+            {"key": "gen_ai.prompt", "value": {"stringValue": "Read the index"}},
+            {"key": "gen_ai.completion", "value": {"stringValue": "Ready"}},
+        ],
+    }
+    child = {
+        "spanId": "0000000000000002",
+        "parentSpanId": root["spanId"],
+        "name": "lookup",
+        "startTimeUnixNano": "2000000",
+        "endTimeUnixNano": "3000000",
+        "status": {"code": 1},
+        "attributes": [
+            {"key": "gen_ai.agent.name", "value": {"stringValue": "worker"}},
+            {"key": "gen_ai.tool.name", "value": {"stringValue": "read"}},
+            {"key": "gen_ai.tool.call.id", "value": {"stringValue": "index"}},
+            {"key": "gen_ai.tool.arguments", "value": {"stringValue": "{}"}},
+            {"key": "gen_ai.tool.output", "value": {"stringValue": "ok"}},
+            {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "10"}},
+        ],
+    }
+    trace_id = "00000000000000000000000000000001"
+    return {
+        "resourceSpans": [
+            {"scopeSpans": [{"spans": [s | {"traceId": trace_id} for s in (child, root)]}]}
+        ]
+    }
+
+
+def _otlp() -> dict[str, Any]:
+    payload = _otlp_payload()
+    spans, turns = from_otlp_json(canonical(payload))
+    tree = HandoffVerifier().verify(spans)
+    audit = verify_trajectory_integrity(turns)
+    scores = [0.95, 0.95, 0.95, 0.945, 0.94, 0.96]
+    with TemporaryDirectory() as directory:
+        base = Path(directory)
+        registry = EvalRunRegistry(base / "runs.jsonl")
+        for day, score in enumerate(scores, 1):
+            registry.append(
+                EvalRunSnapshot(
+                    run_id=f"run-{day}",
+                    commit_sha="0" * 40,
+                    timestamp_utc=f"2026-01-0{day}T00:00:00Z",
+                    suite_sha256=sha256(canonical(payload)),
+                    pass_rate=1.0,
+                    pass_at_k={1: 1.0},
+                    pass_pow_k={1: 1.0},
+                    mean_score=score,
+                    mean_cost_usd=0.10,
+                    mean_latency_ms=20,
+                )
+            )
+            if day == 5:
+                drift = registry.evaluate_trend()
+        healthy = registry.evaluate_trend()
+        observed_scores = [run.mean_score for run in registry.load_all()]
+        paths = write_schema_bundle(base / "schemas")
+        checksums = json.loads(paths[-1].read_bytes())["checksums"]
+        verified = checksums == {p.name: sha256(p.read_bytes().decode()) for p in paths[:-1]}
+        repeat = write_schema_bundle(base / "repeat")
+        same = all(a.read_bytes() == b.read_bytes() for a, b in zip(paths, repeat, strict=True))
+    caught = not drift.passed and any(a.metric == "score_drift" for a in drift.alerts)
+    return {
+        "passed": tree.passed
+        and tree.total_spans == 2
+        and tree.max_observed_depth == 1
+        and audit.total_tool_calls == 1
+        and audit.total_turns == 4
+        and not audit.violations
+        and caught
+        and healthy.passed
+        and healthy.total_runs == 6
+        and observed_scores == scores
+        and len(checksums) == 8
+        and same
+        and verified,
+        "spans": len(spans),
+        "turns": len(turns),
+        "defects": len(tree.defects) + len(audit.violations),
+        "runs": healthy.total_runs,
+        "scores": observed_scores,
+        "drift_rejected": caught,
+        "healthy_passed": healthy.passed,
+        "schemas": len(checksums),
+        "checksums": checksums,
+        "repeat_match": same and verified,
+    }
+
+
 def _suite() -> tuple[dict[str, Any], str]:
     trajectory, audits = _trajectory()
     mcp, contracts = _mcp()
@@ -681,6 +782,7 @@ def _suite() -> tuple[dict[str, Any], str]:
         "ood": ood,
         "adapters": adapters,
         "handoffs": handoffs,
+        "otlp": _otlp(),
     }
     passed = all(row["passed"] for row in summary.values())
     html = render_html_report(
@@ -696,6 +798,13 @@ def _suite() -> tuple[dict[str, Any], str]:
         fuzz_result=fuzz,
         diff_reports=diffs,
         metadata={"scenarios": summary},
+        trend_scores=summary["otlp"]["scores"],
+        contract_counts={
+            "OTLP spans": summary["otlp"]["spans"],
+            "Trajectory turns": summary["otlp"]["turns"],
+            "Audit defects": summary["otlp"]["defects"],
+            "Artifact schemas": summary["otlp"]["schemas"],
+        },
         compaction_chars=(trajectory["original_chars"], trajectory["compact_chars"]),
     )
     return summary, html
@@ -716,6 +825,7 @@ def benchmark_table(summary: dict[str, Any]) -> str:
     adapters = summary["adapters"]
     rel = summary["reliability"]
     h = summary["handoffs"]
+    otlp = summary["otlp"]
     at, hat = ("/".join(f"{v:.3f}" for v in rel[key]) for key in ("pass_at_k", "pass_hat_k"))
     return "\n".join(
         [
@@ -759,6 +869,12 @@ def benchmark_table(summary: dict[str, Any]) -> str:
                 f"depth {h['depth']}, {h['caught']}/2 defects caught, {h['permutations']} exact permutations, "
                 f"two-sided p {h['p_two_sided']:.7f}, MDE {h['mde']:.5f}, "
                 f"{h['valid']} valid and {h['invalid']} invalid cases, {h['mismatches']} mismatches |"
+            ),
+            (
+                f"| OTLP ingestion, trend registry and schema export | {otlp['spans']} spans, "
+                f"{otlp['turns']} turns, {otlp['defects']} defects, {otlp['runs']} runs, "
+                f"drift rejected {otlp['drift_rejected']}, healthy passed {otlp['healthy_passed']}, "
+                f"{otlp['schemas']} schemas, repeat checksum match {otlp['repeat_match']} |"
             ),
         ]
     )

@@ -40,6 +40,9 @@ class Turn(Model):
     output_tokens: int = Field(default=0, ge=0)
 
 
+TrajectoryTurn = Turn
+
+
 class Trajectory(Model):
     trajectory_id: str
     turns: tuple[Turn, ...]
@@ -257,11 +260,13 @@ def _chars(turn: Turn) -> int:
 
 
 def verify_trajectory_integrity(
-    trajectory: Trajectory,
+    trajectory: Trajectory | Sequence[Turn],
     *,
     max_tool_output_chars: int = 65536,
     registry: RuleRegistry | None = None,
 ) -> TrajectoryAuditReport:
+    if not isinstance(trajectory, Trajectory):
+        trajectory = Trajectory(trajectory_id="otlp", turns=tuple(trajectory))
     if max_tool_output_chars < 0:
         raise ValueError("negative tool output limit")
     issues: list[IntegrityViolation] = []

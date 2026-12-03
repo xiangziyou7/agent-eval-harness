@@ -24,13 +24,21 @@ from .mcp_verifier import (
     verify_tool_specs,
 )
 from .ood_gate import EvalRecord, OODGateConfig, evaluate_ood_gate, render_markdown_report
+from .otlp import from_otlp_json
+from .registry import EvalRunRegistry
 from .reliability import (
     ReliabilityGateConfig,
     ReliabilityReport,
     evaluate_reliability,
     load_trial_records_jsonl,
 )
-from .trajectory import compact_trajectory, load_trajectory_jsonl, verify_trajectory_integrity
+from .schemas import write_schema_bundle
+from .trajectory import (
+    Trajectory,
+    compact_trajectory,
+    load_trajectory_jsonl,
+    verify_trajectory_integrity,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -94,7 +102,18 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument("--invocations", type=Path)
     report.add_argument("--reliability", type=Path, help="trial JSONL or reliability report JSON")
     report.add_argument("--from-benchmark", action="store_true")
-    for cmd in (verify, mcp, gate, diff, reliability, handoffs, fuzz):
+    otlp = subs.add_parser("import-otlp", help="convert an OTLP trace export")
+    otlp.add_argument("otlp_json", type=Path)
+    otlp.add_argument("--out-spans", type=Path)
+    otlp.add_argument("--out-trajectory", type=Path)
+    otlp.add_argument("--verify", action="store_true")
+    trend = subs.add_parser("trend", help="check the latest evaluation against preceding runs")
+    trend.add_argument("ledger_jsonl", type=Path)
+    trend.add_argument("--window", type=int, default=5)
+    trend.add_argument("--max-score-drop", type=float, default=0.02)
+    schemas = subs.add_parser("export-schemas", help="write artifact schemas and checksum index")
+    schemas.add_argument("--out-dir", type=Path, required=True)
+    for cmd in (verify, mcp, gate, diff, reliability, handoffs, fuzz, otlp, trend):
         cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     return parser
 
@@ -216,6 +235,10 @@ def _write_report(args: argparse.Namespace) -> None:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.command == "export-schemas":
+        for path in write_schema_bundle(args.out_dir):
+            print(path.name)
+        return 0
     if args.command == "benchmark":
         return benchmark(args.out_dir, args.check)
     if args.command == "report":
@@ -246,7 +269,45 @@ def _run(args: argparse.Namespace) -> int:
         write_text(args.out, "".join(line + "\n" for line in lines))
         return 0
     data: Any
-    if args.command == "handoffs":
+    if args.command == "import-otlp":
+        paths = [p.resolve() for p in (args.otlp_json, args.out_spans, args.out_trajectory) if p]
+        if len(set(paths)) != len(paths):
+            raise ValueError("input and output paths must be distinct")
+        spans, turns = from_otlp_json(args.otlp_json.read_text(encoding="utf-8-sig"))
+        trace = Trajectory(trajectory_id="otlp", turns=tuple(turns))
+        data = {
+            "spans": [s.model_dump(mode="json") for s in spans],
+            "trajectory": trace.model_dump(mode="json"),
+        }
+        passed = True
+        if args.verify:
+            delegation = HandoffVerifier().verify(spans)
+            integrity = verify_trajectory_integrity(trace)
+            passed = delegation.passed and integrity.passed
+            data.update(
+                handoff_audit=delegation.model_dump(), trajectory_audit=integrity.model_dump()
+            )
+        if args.out_spans:
+            write_text(args.out_spans, canonical(data["spans"]) + "\n")
+        if args.out_trajectory:
+            write_text(args.out_trajectory, canonical(data["trajectory"]) + "\n")
+        human = f"Imported {len(spans)} spans, {len(turns)} turns"
+        if args.verify:
+            human += " / " + ("PASS" if passed else "FAIL")
+    elif args.command == "trend":
+        if not args.ledger_jsonl.is_file():
+            raise ValueError("expected an existing JSONL ledger")
+        trend = EvalRunRegistry(args.ledger_jsonl).evaluate_trend(
+            window=args.window, max_score_drop=args.max_score_drop
+        )
+        passed, data = trend.passed, trend.model_dump()
+        human = "\n".join(
+            [
+                f"Trend {'PASS' if passed else 'FAIL'} / {trend.total_runs} runs",
+                *(f"{a.metric}: {a.message}" for a in trend.alerts),
+            ]
+        )
+    elif args.command == "handoffs":
         spans = TypeAdapter(list[AgentSpan]).validate_json(
             args.spans.read_text(encoding="utf-8-sig")
         )
