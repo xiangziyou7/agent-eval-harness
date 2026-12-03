@@ -127,11 +127,18 @@ def test_benchmark_entry_points_and_readme_metrics(tmp_path, monkeypatch, capsys
     assert report["suite_sha256"] == hashlib.sha256(payload).hexdigest()
     assert report["passed"] and report["repeat_match"]
     live = run_suite()
-    assert set(live) == {"trajectory", "mcp", "resilience", "ood", "adapters"}
+    assert set(live) == {"trajectory", "mcp", "resilience", "ood", "adapters", "reliability"}
+    assert (
+        live["ood"]["manifest_sha256"]
+        == "0773091894ff0d54257ae92af99b68eea6b6ab4a242ed4d8d07389601bdc6d14"
+    )
+    assert live["reliability"]["caught"] == live["reliability"]["schema_traps"] == 4
+    assert live["reliability"]["plugin_calls"] == live["reliability"]["stream_count"] == 500
     assert live == report["scenarios"]
     table = benchmark_table(live)
     assert md.split("\n\n")[1] == table
     for name in ("README.md", "README_zh.md"):
         doc = (ROOT / name).read_text(encoding="utf-8")
+        assert "v0.3.0" in doc
         start = doc.index("| Scenario | Observed result |")
         assert doc[start:].split("\n\n", 1)[0] == table

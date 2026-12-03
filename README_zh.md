@@ -60,7 +60,7 @@ aeh report --trajectory trace.jsonl --baseline base.jsonl --candidate trace.json
 aeh report --from-benchmark --out benchmark.html
 ```
 
-- **轨迹。** 每行 JSONL 存放一条完整轨迹。v0.2.0 支持下表七种格式，可通过行内 `format` 或 Python 加载器的 `format=` 显式指定。特征明确的载荷会自动识别。仅有角色和文本的记录可能对应多种框架，建议显式指定格式。审计报告的轮次下标从零开始。`--max-tool-output-chars` 设置工具输出的长度告警阈值。压缩始终保留开头的系统轮次和最近的完整交互，因此结果可能超出预算。即使字符限额很小，也会保留完整截断标记。
+- **轨迹。** 每行 JSONL 存放一条完整轨迹。v0.3.0 支持下表七种格式，可通过行内 `format` 或 Python 加载器的 `format=` 显式指定。特征明确的载荷会自动识别。仅有角色和文本的记录可能对应多种框架，建议显式指定格式。审计报告的轮次下标从零开始。`--max-tool-output-chars` 设置工具输出的长度告警阈值。压缩始终保留开头的系统轮次和最近的完整交互，因此结果可能超出预算。即使字符限额很小，也会保留完整截断标记。
 - **MCP。** 工具声明使用 JSON 数组，或使用含 `tools` 数组的 MCP 列表响应。每条调用记录包含 `tool_name`、`arguments` 和可选的 `response_text`。校验范围包括基础类型及其联合、对象属性、必填字段、额外属性、数组元素、枚举、数值上下界和默认值类型。凭据检查在参数键名、值和响应文本中匹配已支持的模式。
 - **门禁。** 每条 JSONL 记录提供 `sample_id`、`group_id`、`slice_name`、数值 `score` 和布尔值 `passed`。可选字段 `latency_ms` 和 `tokens` 也计入清单哈希。基线和候选记录按样本与切片的组合键唯一配对，并要求组别一致。阈值作用于平均得分。有基线时，在切片内及全局分别对样本配对差值做重采样。单独评估候选时，切片区间描述候选均值。Python 接口的 `splits_for_leakage_check` 参数用于检查跨集合的组别泄漏。
 - **退出码。** 检查通过返回 `0`，评估失败返回 `1`，输入无效或文件错误返回 `2`。校验命令支持 `--json`。
@@ -95,6 +95,46 @@ assert report.passed and report.final_output == "INDEX"
 
 向回放器传入 `ExecutionBudget` 或 `BudgetTracker` 可限制调用次数。调用方负责向跟踪器提供 token 用量和费用，耗时限额在准入时检查。熔断器按实例统计调用。`with breaker.probe()` 会记录成功、异常和取消。修复流程通过 `MonotonicRepairGate.run` 接收确定性的 `RepairTool` 和校验函数。工具处理状态副本，报告记录保留量检查、评分排序结果和最终提交的状态。
 
+## v0.3.0 多次试验与资源预算
+
+每行 JSONL 记录一次试验。同一任务的切片名须一致，试验编号为任务内唯一的非负整数，结果为布尔值。
+
+```json
+{"task_id":"lookup","slice_name":"clean","trial_index":0,"passed":true}
+```
+
+```sh
+aeh reliability trials.jsonl --baseline base-trials.jsonl --k 1,3,5 --min-pass-hat-k 3=0.6 --max-flaky-rate 0.2 --max-pass-hat-drop 0.05 --json
+aeh report --reliability trials.jsonl --out reliability.html
+aeh gate --candidate candidate.jsonl --baseline baseline.jsonl --max-p95-latency-ratio 1.25 --max-mean-token-ratio 1.2 --max-mean-cost-ratio 1.1
+```
+
+从同一任务无放回地抽取 k 次试验，`pass@k` 表示至少一次成功的概率，`pass^k` 表示全部成功的概率。每侧每个任务至少需要 k 次试验。总体和切片均值都按任务等权计算。任务同时出现成功与失败时计入波动任务数。每项任务附有通过率的 Wilson 95% 置信区间。回归门禁在每个 k 上比较总体一致性。HTML 报告可以读取采用默认 k 的试验 JSONL，也可以读取保存了自定义门限的可靠性 JSON。
+
+Pareto 面板展示平均质量得分和按最近秩计算的 p95 延迟。JSON 另含 p50 延迟、平均 token 数、平均美元费用，以及平均延迟差与 token 数差的配对自助法 95% 区间。预算要求基线与候选都有完整测量。显式记录的零值参与计算。两侧均为零时比值为 1，从零增加时超出任意有限预算，JSON 比值为 null。
+
+## 流式审计与契约规则
+
+```python
+from agent_eval_harness import IntegrityViolation, RuleRegistry, stream_audit_jsonl
+
+registry = RuleRegistry()
+
+def require_turns(trace):
+    if trace.turns:
+        return []
+    return [IntegrityViolation(code="EMPTY_TRACE", severity="error",
+                               turn_index=0, message="Expected at least one turn")]
+
+registry.register_trajectory_rule(require_turns)
+summary = stream_audit_jsonl("trace.jsonl", registry=registry, max_sample_violations=5)
+print(summary.total_trajectories, summary.violation_histogram)
+```
+
+`iter_trajectory_jsonl` 支持路径或已打开的文本流。审计逐条处理轨迹，保留最先出现的指定数量的问题样例。记录 256 种问题码后，新出现的问题码统一计入 `__other__`。`register_invocation_rule` 可以为 `verify_invocation` 追加接收工具定义和调用记录的规则。
+
+MCP 校验器解析内部 JSON Pointer，检查各分支的悬空与循环引用。支持 `anyOf`、`oneOf`、`allOf`、字符串长度与格式（UUID、日期时间、邮箱和 URI）、数组长度和元素唯一性。模式匹配采用 Pydantic 的线性时间 Rust 正则引擎，模式长度上限为 1024 个字符。凭据检查遍历整个参数树和响应文本。
+
 ## 离线基准实测
 
 | Scenario | Observed result |
@@ -104,6 +144,7 @@ assert report.passed and report.final_output == "INDEX"
 | Replay and repair | 3 steps matched, 2/2 faults recovered, circuit CLOSED, loop blocked True, 1 rolled back, 1 committed |
 | OOD | 60 pairs, 3 slices, 0.9000 to 0.9250, delta +0.0250 (95% CI +0.0222 to +0.0278), 2/2 controls rejected (100%) |
 | Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
+| Reliability, schema composition and streaming | k=1/3/5 pass@k 0.533/0.667/0.667, pass^k 0.533/0.367/0.333, 1 flaky task, drop rejected True, 4/4 schema traps caught, 0 false positives, 500 traces, 500 plugin calls, 0 findings, budget rejected True |
 
 表格直接取自基准输出。轨迹场景统计消息正文、规范化参数和工具结果的字符数，保留比例的分母为压缩前字符数。OOD 负对照分别引入跨集合组别泄漏和仅发生在对抗切片的退化。置信区间按样本配对差值进行百分位自助法估计。这些数值对应仓库内的合成场景。
 

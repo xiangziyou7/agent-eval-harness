@@ -95,10 +95,15 @@ def test_benchmark_report_cli(tmp_path):
     html = out.read_bytes()
     assert main(args) == 0 and out.read_bytes() == html
     page = Page(html.decode())
+    assert page.tags.count("polyline") == 2
     assert page.tags.count("details") > 10 and page.tags.count("circle") == 3
     text = "".join(page.content)
     for label in [
         "Offline benchmark / PASS",
+        "Multi-trial reliability",
+        "pass@k",
+        "pass^k",
+        "Pareto quality and latency",
         "MCP contract violations",
         "Replay events",
         "Repair decisions and rollbacks",
@@ -155,3 +160,28 @@ def test_bad_cli_input_preserves_output(tmp_path, args):
     out = tmp_path / "report"
     out.write_bytes(b"original")
     assert main(["report", "--out", str(out), *args]) == 2 and out.read_bytes() == b"original"
+
+
+def test_reliability_cli_report_roundtrip(tmp_path, capsys):
+    rows = tmp_path / "trials.jsonl"
+    rows.write_text(
+        "\n".join(
+            json.dumps(
+                {"task_id": "task", "slice_name": INJECTION, "trial_index": i, "passed": i < 3}
+            )
+            for i in range(5)
+        ),
+        encoding="utf-8",
+    )
+    assert main(["reliability", str(rows), "--min-pass-hat-k", "5=1", "--json"]) == 1
+    summary = tmp_path / "report.json"
+    summary.write_text(capsys.readouterr().out, encoding="utf-8")
+    for source in (rows, summary):
+        dest = tmp_path / "page.html"
+        assert main(["report", "--reliability", str(source), "--out", str(dest)]) == 0
+        html = dest.read_text(encoding="utf-8")
+        page = Page(html)
+        assert page.tags.count("polyline") == 2
+        assert "script" not in page.tags and escape(json.dumps(INJECTION), quote=True) in html
+        assert ("FAIL / Trial reliability" in html) == (source == summary)
+    assert main(["report", "--reliability", str(rows), "--from-benchmark", "--out", str(dest)]) == 2

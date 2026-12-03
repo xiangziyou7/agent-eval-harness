@@ -22,6 +22,12 @@ from .mcp_verifier import (
     verify_tool_specs,
 )
 from .ood_gate import EvalRecord, OODGateConfig, evaluate_ood_gate, render_markdown_report
+from .reliability import (
+    ReliabilityGateConfig,
+    ReliabilityReport,
+    evaluate_reliability,
+    load_trial_records_jsonl,
+)
 from .trajectory import compact_trajectory, load_trajectory_jsonl, verify_trajectory_integrity
 
 
@@ -46,6 +52,17 @@ def _parser() -> argparse.ArgumentParser:
     gate.add_argument("--min-slice", type=float, default=0.85)
     gate.add_argument("--seed", type=int, default=20261203)
     gate.add_argument("--out-md", type=Path)
+    for flag in ("max-p95-latency-ratio", "max-mean-token-ratio", "max-mean-cost-ratio"):
+        gate.add_argument("--" + flag, type=float)
+    reliability = subs.add_parser(
+        "reliability", help="measure repeated-trial success and consistency"
+    )
+    reliability.add_argument("file", type=Path)
+    reliability.add_argument("--baseline", type=Path)
+    reliability.add_argument("--k", default="1,3,5", help="comma-separated sample sizes")
+    reliability.add_argument("--min-pass-hat-k", action="append", default=[], metavar="K=RATE")
+    reliability.add_argument("--max-flaky-rate", type=float)
+    reliability.add_argument("--max-pass-hat-drop", type=float)
     bench = subs.add_parser("benchmark", help="run the offline reference suite")
     bench.add_argument("--out-dir", type=Path, default=Path("benchmark-results"))
     bench.add_argument("--check", action="store_true")
@@ -60,8 +77,9 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument("--candidate", type=Path)
     report.add_argument("--mcp-tools", type=Path)
     report.add_argument("--invocations", type=Path)
+    report.add_argument("--reliability", type=Path, help="trial JSONL or reliability report JSON")
     report.add_argument("--from-benchmark", action="store_true")
-    for cmd in (verify, mcp, gate, diff):
+    for cmd in (verify, mcp, gate, diff, reliability):
         cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     return parser
 
@@ -126,9 +144,31 @@ def _diff_files(baseline: Path, candidate: Path) -> tuple[TrajectoryDiffReport, 
     return reports
 
 
+def _read_reliability(path: Path) -> ReliabilityReport:
+    if path.suffix.lower() != ".jsonl":
+        raw = path.read_text(encoding="utf-8-sig")
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if isinstance(value, dict) and "task_id" not in value:
+                return ReliabilityReport.model_validate_json(raw)
+    return evaluate_reliability(load_trial_records_jsonl(path))
+
+
 def _write_report(args: argparse.Namespace) -> None:
     if args.from_benchmark:
-        if any((args.trajectory, args.baseline, args.candidate, args.mcp_tools, args.invocations)):
+        if any(
+            (
+                args.trajectory,
+                args.baseline,
+                args.candidate,
+                args.mcp_tools,
+                args.invocations,
+                args.reliability,
+            )
+        ):
             raise ValueError("--from-benchmark uses the bundled fixtures exclusively")
         html = render_benchmark_report()
     else:
@@ -136,7 +176,7 @@ def _write_report(args: argparse.Namespace) -> None:
             raise ValueError("--baseline and --candidate must be supplied together")
         if args.invocations and not args.mcp_tools:
             raise ValueError("--invocations requires --mcp-tools")
-        if not any((args.trajectory, args.baseline, args.mcp_tools)):
+        if not any((args.trajectory, args.baseline, args.mcp_tools, args.reliability)):
             raise ValueError("supply an audit input or --from-benchmark")
         audits = []
         if args.trajectory:
@@ -147,6 +187,7 @@ def _write_report(args: argparse.Namespace) -> None:
                 raise ValueError("trajectory file contains no records")
         html = render_html_report(
             trajectory_reports=audits,
+            reliability_report=_read_reliability(args.reliability) if args.reliability else None,
             diff_reports=_diff_files(args.baseline, args.candidate) if args.baseline else (),
             mcp_report=_contracts(args.mcp_tools, args.invocations) if args.mcp_tools else None,
         )
@@ -198,6 +239,34 @@ def _run(args: argparse.Namespace) -> int:
             + ", ".join(f"{v.code}@{v.turn_index}" for v in r.violations)
             for r in reports
         )
+    elif args.command == "reliability":
+        floors = {}
+        for threshold in args.min_pass_hat_k:
+            key, rate = threshold.split("=")
+            if int(key) in floors:
+                raise ValueError("duplicate pass^k threshold")
+            floors[int(key)] = float(rate)
+        reliability = evaluate_reliability(
+            load_trial_records_jsonl(args.file),
+            baseline=load_trial_records_jsonl(args.baseline) if args.baseline else None,
+            config=ReliabilityGateConfig(
+                ks=tuple(int(k) for k in args.k.split(",")),
+                min_pass_hat_k=floors,
+                max_flaky_rate=args.max_flaky_rate,
+                max_pass_hat_drop=args.max_pass_hat_drop,
+            ),
+        )
+        passed, data = reliability.passed, reliability.model_dump()
+        human = "\n".join(
+            [
+                f"Reliability {'PASS' if passed else 'FAIL'} / {reliability.flaky_task_count} flaky of {reliability.task_count} tasks",
+                *(
+                    f"k={k} pass@k={reliability.overall_pass_at_k[k]:.6f} pass^k={reliability.overall_pass_hat_k[k]:.6f}"
+                    for k in reliability.ks
+                ),
+                *reliability.failure_reasons,
+            ]
+        )
     elif args.command == "verify-mcp":
         contracts = _contracts(args.specs, args.invocations)
         data = contracts.model_dump()
@@ -210,7 +279,12 @@ def _run(args: argparse.Namespace) -> int:
         )
     else:
         config = OODGateConfig(
-            min_global_score=args.min_global, min_slice_score=args.min_slice, seed=args.seed
+            min_global_score=args.min_global,
+            min_slice_score=args.min_slice,
+            seed=args.seed,
+            max_p95_latency_ratio=args.max_p95_latency_ratio,
+            max_mean_token_ratio=args.max_mean_token_ratio,
+            max_mean_cost_ratio=args.max_mean_cost_ratio,
         )
         gate = evaluate_ood_gate(
             _records(args.candidate),

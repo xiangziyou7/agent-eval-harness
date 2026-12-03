@@ -3,7 +3,7 @@
 import hashlib
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -25,15 +25,19 @@ def sha256(text: str) -> str:
 
 def jsonl(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
     with path.open(encoding="utf-8-sig") as stream:
-        for number, line in enumerate(stream, 1):
-            if line.strip():
-                try:
-                    record = json.loads(line)
-                except ValueError as exc:
-                    raise ValueError(f"{path.name} line {number}: invalid JSON") from exc
-                if not isinstance(record, dict):
-                    raise ValueError(f"{path.name} line {number}: expected an object")
-                yield number, record
+        yield from jsonl_rows(stream, path.name)
+
+
+def jsonl_rows(stream: Iterable[str], name: str) -> Iterator[tuple[int, dict[str, Any]]]:
+    for number, line in enumerate(stream, 1):
+        if line.strip():
+            try:
+                record = json.loads(line)
+            except ValueError as exc:
+                raise ValueError(f"{name} line {number}: invalid JSON") from exc
+            if not isinstance(record, dict):
+                raise ValueError(f"{name} line {number}: expected an object")
+            yield number, record
 
 
 def write_text(path: Path, content: str) -> None:

@@ -5,6 +5,7 @@ import random
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from statistics import fmean
+from typing import Literal
 
 from pydantic import Field
 
@@ -19,6 +20,7 @@ class EvalRecord(Model):
     passed: bool
     latency_ms: float = Field(default=0.0, ge=0)
     tokens: int = Field(default=0, ge=0)
+    cost_usd: float | None = Field(default=None, ge=0)
 
 
 class SplitLeakageReport(Model):
@@ -52,9 +54,33 @@ class OODGateConfig(Model):
     min_slice_score: float = 0.85
     max_slice_regression: float = Field(default=0.01, ge=0)
     max_latency_ratio: float | None = Field(default=None, gt=0)
+    max_p95_latency_ratio: float | None = Field(default=None, gt=0)
+    max_mean_token_ratio: float | None = Field(default=None, gt=0)
+    max_mean_cost_ratio: float | None = Field(default=None, gt=0)
     bootstrap_resamples: int = Field(default=1000, ge=1)
     seed: int = 20261203
     confidence: float = Field(default=0.95, gt=0, lt=1)
+
+
+class ParetoMetrics(Model):
+    p50_latency_ms: float | None
+    p95_latency_ms: float | None
+    mean_tokens: float | None
+    mean_cost_usd: float | None
+
+
+class ParetoSummary(Model):
+    candidate: ParetoMetrics
+    baseline: ParetoMetrics | None
+    p50_latency_ratio: float | None
+    p95_latency_ratio: float | None
+    mean_token_ratio: float | None
+    mean_cost_ratio: float | None
+    latency_delta_ci: BootstrapCI | None
+    token_delta_ci: BootstrapCI | None
+    classification: Literal[
+        "strict_win", "quality_up_cost_up", "efficiency_win", "neutral", "regression"
+    ]
 
 
 class OODGateReport(Model):
@@ -67,6 +93,7 @@ class OODGateReport(Model):
     leakage: SplitLeakageReport | None
     manifest_sha256: str
     failure_reasons: tuple[str, ...]
+    pareto: ParetoSummary | None = None
 
 
 def check_group_leakage(splits: Mapping[str, Sequence[EvalRecord]]) -> SplitLeakageReport:
@@ -116,6 +143,117 @@ def _ordered(rows: Sequence[EvalRecord]) -> list[EvalRecord]:
     return sorted(rows, key=_key)
 
 
+def _metrics(rows: Sequence[EvalRecord]) -> ParetoMetrics:
+    latency = sorted(r.latency_ms for r in rows if "latency_ms" in r.model_fields_set)
+    complete = len(latency) == len(rows)
+    costs = [r.cost_usd for r in rows if r.cost_usd is not None]
+    return ParetoMetrics(
+        p50_latency_ms=latency[(len(rows) - 1) // 2] if complete else None,
+        p95_latency_ms=latency[(95 * len(rows) - 1) // 100] if complete else None,
+        mean_tokens=fmean(r.tokens for r in rows)
+        if all("tokens" in r.model_fields_set for r in rows)
+        else None,
+        mean_cost_usd=fmean(costs) if len(costs) == len(rows) else None,
+    )
+
+
+def _pareto(
+    rows: Sequence[EvalRecord],
+    base: Sequence[EvalRecord] | None,
+    config: OODGateConfig,
+    failures: list[str],
+    quality_delta: float | None,
+) -> ParetoSummary | None:
+    candidate = _metrics(rows)
+    baseline = None if base is None else _metrics(base)
+    increased = decreased = comparable = False
+
+    def compare(
+        metric: str, value: float | None, reference: float | None, limit: float | None
+    ) -> float | None:
+        nonlocal increased, decreased, comparable
+        if value is None or reference is None:
+            if limit is not None:
+                raise ValueError(f"{metric} requires complete baseline and candidate measurements")
+            return None
+        comparable = True
+        increased |= value > reference
+        decreased |= value < reference
+        ratio = value / reference if reference else (1.0 if value == 0 else None)
+        if ratio is not None and not math.isfinite(ratio):
+            ratio = None
+        if limit is not None and (ratio is None or ratio > limit):
+            failures.append(metric)
+        return ratio
+
+    median_latency = compare(
+        "p50_latency_ratio",
+        candidate.p50_latency_ms,
+        baseline.p50_latency_ms if baseline else None,
+        None,
+    )
+    latency = compare(
+        "max_p95_latency_ratio",
+        candidate.p95_latency_ms,
+        baseline.p95_latency_ms if baseline else None,
+        config.max_p95_latency_ratio,
+    )
+    tokens = compare(
+        "max_mean_token_ratio",
+        candidate.mean_tokens,
+        baseline.mean_tokens if baseline else None,
+        config.max_mean_token_ratio,
+    )
+    cost = compare(
+        "max_mean_cost_ratio",
+        candidate.mean_cost_usd,
+        baseline.mean_cost_usd if baseline else None,
+        config.max_mean_cost_ratio,
+    )
+    if not any(
+        r.cost_usd is not None or r.model_fields_set.intersection({"latency_ms", "tokens"})
+        for group in (rows, base or ())
+        for r in group
+    ):
+        return None
+
+    def interval(values: list[float]) -> BootstrapCI:
+        return deterministic_bootstrap_ci(
+            values, seed=config.seed, resamples=config.bootstrap_resamples
+        )
+
+    category: Literal["strict_win", "quality_up_cost_up", "efficiency_win", "neutral", "regression"]
+    if quality_delta is None or not comparable:
+        category = "neutral"
+    elif quality_delta > 0:
+        category = "quality_up_cost_up" if increased else "strict_win"
+    elif quality_delta < 0 or increased:
+        category = "regression"
+    else:
+        category = "efficiency_win" if decreased else "neutral"
+    return ParetoSummary(
+        candidate=candidate,
+        baseline=baseline,
+        p50_latency_ratio=median_latency,
+        p95_latency_ratio=latency,
+        mean_token_ratio=tokens,
+        mean_cost_ratio=cost,
+        classification=category,
+        latency_delta_ci=interval([r.latency_ms - b.latency_ms for r, b in zip(rows, base)])
+        if base
+        and baseline
+        and baseline.p95_latency_ms is not None
+        and candidate.p95_latency_ms is not None
+        else None,
+        token_delta_ci=interval([r.tokens - b.tokens for r, b in zip(rows, base)])
+        if base
+        and baseline
+        and baseline.mean_tokens is not None
+        and candidate.mean_tokens is not None
+        else None,
+    )
+
+
 _DEFAULT_CONFIG = OODGateConfig()
 
 
@@ -150,12 +288,25 @@ def evaluate_ood_gate(
     splits = splits_for_leakage_check
     leakage = check_group_leakage(splits) if splits is not None else None
     manifest = {
-        "candidate": [r.model_dump() for r in rows],
-        "config": config.model_dump(),
-        "baseline": None if base is None else [r.model_dump() for r in base],
+        "candidate": [r.model_dump(exclude_none=True) for r in rows],
+        "config": config.model_dump(
+            exclude={
+                field
+                for field in (
+                    "max_p95_latency_ratio",
+                    "max_mean_token_ratio",
+                    "max_mean_cost_ratio",
+                )
+                if getattr(config, field) is None
+            }
+        ),
+        "baseline": None if base is None else [r.model_dump(exclude_none=True) for r in base],
         "splits": None
         if splits is None
-        else {k: sorted((r.model_dump() for r in v), key=canonical) for k, v in splits.items()},
+        else {
+            k: sorted((r.model_dump(exclude_none=True) for r in v), key=canonical)
+            for k, v in splits.items()
+        },
     }
     failures = []
     mean = fmean(r.score for r in rows)
@@ -198,7 +349,9 @@ def evaluate_ood_gate(
         )
         failures.extend(f"{name}/{reason}" for reason in reasons)
     global_ci = interval(deltas) if base is not None else None
+    pareto = _pareto(rows, base, config, failures, None if global_ci is None else global_ci.mean)
     return OODGateReport(
+        pareto=pareto,
         passed=not failures,
         global_candidate=mean,
         global_baseline=None if base is None else fmean(b.score for b in base),

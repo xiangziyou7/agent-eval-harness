@@ -1,15 +1,20 @@
 """Normalize provider transcripts, audit call lifetimes and compact whole exchanges."""
 
+from __future__ import annotations
+
 import json
 import re
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field
 
-from ._core import Model, canonical, jsonl
+from ._core import Model, canonical
+
+if TYPE_CHECKING:
+    from .streaming import RuleRegistry
 
 
 class ToolCall(Model):
@@ -183,7 +188,18 @@ def _detect_format(row: dict[str, Any]) -> str:
     return "anthropic" if anthropic and not openai else "openai"
 
 
-def load_trajectory_jsonl(path: Path, *, format: str | None = None) -> list[Trajectory]:
+_FORMATS = {
+    "native",
+    "openai",
+    "anthropic",
+    "openai_responses",
+    "inspect_ai",
+    "langgraph",
+    "mcp_jsonrpc",
+}
+
+
+def _trajectory_from_row(row: dict[str, Any], number: int, format: str | None) -> Trajectory:
     from .adapters import (
         from_inspect_ai_sample,
         from_langgraph_state,
@@ -191,63 +207,45 @@ def load_trajectory_jsonl(path: Path, *, format: str | None = None) -> list[Traj
         from_openai_responses,
     )
 
-    formats = {
-        "native",
-        "openai",
-        "anthropic",
-        "openai_responses",
-        "inspect_ai",
-        "langgraph",
-        "mcp_jsonrpc",
-    }
-    if format is not None and format not in formats:
-        raise ValueError(f"unknown trajectory format {format!r}")
-    out = []
-    for number, row in jsonl(path):
-        try:
-            declared = row.pop("format", None)
-            fmt = format or declared or _detect_format(row)
-            identifier = row.get("trajectory_id", f"line-{number}")
-            if fmt == "native":
-                out.append(Trajectory.model_validate_json(canonical(row)))
-                continue
-            if fmt == "openai_responses":
-                if "input" in row or "output" in row:
-                    inputs = row.get("input", [])
-                    if isinstance(inputs, str):
-                        inputs = [{"role": "user", "content": inputs}]
-                    outputs = row.get("output", [])
-                    if not isinstance(inputs, list) or not isinstance(outputs, list):
-                        raise ValueError("expected Responses input and output arrays")
-                    items = [*inputs, *outputs]
-                else:
-                    items = row["items"] if "items" in row else row["messages"]
-                out.append(from_openai_responses(identifier, items))
-                continue
-            if fmt == "inspect_ai":
-                sample = row.get("sample", row)
-                out.append(
-                    from_inspect_ai_sample(
-                        sample,
-                        trajectory_id=row.get("trajectory_id") if "id" in sample else identifier,
-                    )
-                )
-                continue
-            if fmt == "langgraph":
-                out.append(from_langgraph_state(identifier, row.get("state", row)))
-                continue
-            if fmt == "mcp_jsonrpc":
-                out.append(from_mcp_jsonrpc_log(identifier, row["frames"]))
-                continue
-            messages = row["messages"]
-            if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
-                raise ValueError("messages must be a list of objects")
-            loaders = {"openai": from_openai_messages, "anthropic": from_anthropic_messages}
-            loader = loaders[fmt]
-            out.append(loader(identifier, messages))
-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
-            raise ValueError(f"{path.name} line {number}: invalid trajectory ({exc})") from exc
-    return out
+    declared = row.pop("format", None)
+    fmt = format or declared or _detect_format(row)
+    identifier = row.get("trajectory_id", f"line-{number}")
+    if fmt == "native":
+        return Trajectory.model_validate_json(canonical(row))
+    if fmt == "openai_responses":
+        if "input" in row or "output" in row:
+            inputs = row.get("input", [])
+            if isinstance(inputs, str):
+                inputs = [{"role": "user", "content": inputs}]
+            outputs = row.get("output", [])
+            if not isinstance(inputs, list) or not isinstance(outputs, list):
+                raise ValueError("expected Responses input and output arrays")
+            items = [*inputs, *outputs]
+        else:
+            items = row["items"] if "items" in row else row["messages"]
+        return from_openai_responses(identifier, items)
+    if fmt == "inspect_ai":
+        sample = row.get("sample", row)
+        return from_inspect_ai_sample(
+            sample,
+            trajectory_id=row.get("trajectory_id") if "id" in sample else identifier,
+        )
+    if fmt == "langgraph":
+        return from_langgraph_state(identifier, row.get("state", row))
+    if fmt == "mcp_jsonrpc":
+        return from_mcp_jsonrpc_log(identifier, row["frames"])
+    messages = row["messages"]
+    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
+        raise ValueError("messages must be a list of objects")
+    loaders = {"openai": from_openai_messages, "anthropic": from_anthropic_messages}
+    loader = loaders[fmt]
+    return loader(identifier, messages)
+
+
+def load_trajectory_jsonl(path: Path, *, format: str | None = None) -> list[Trajectory]:
+    from .streaming import iter_trajectory_jsonl
+
+    return list(iter_trajectory_jsonl(path, format="auto" if format is None else format))
 
 
 def _chars(turn: Turn) -> int:
@@ -259,7 +257,10 @@ def _chars(turn: Turn) -> int:
 
 
 def verify_trajectory_integrity(
-    trajectory: Trajectory, *, max_tool_output_chars: int = 65536
+    trajectory: Trajectory,
+    *,
+    max_tool_output_chars: int = 65536,
+    registry: RuleRegistry | None = None,
 ) -> TrajectoryAuditReport:
     if max_tool_output_chars < 0:
         raise ValueError("negative tool output limit")
@@ -312,6 +313,9 @@ def verify_trajectory_integrity(
     for key, indices in unanswered.items():
         for index in indices:
             issue("ORPHAN_TOOL_CALL", index, key)
+    if registry is not None:
+        for rule in registry.trajectory_rules:
+            issues.extend(rule(trajectory))
     return TrajectoryAuditReport(
         trajectory_id=trajectory.trajectory_id,
         passed=all(v.severity != "error" for v in issues),

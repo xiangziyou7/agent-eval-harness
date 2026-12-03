@@ -10,6 +10,7 @@ from .budget_guard import RepairGateReport
 from .diff import TrajectoryDiffReport
 from .mcp_verifier import ContractReport
 from .ood_gate import OODGateReport
+from .reliability import ReliabilityReport
 from .replay import ReplayReport
 from .trajectory import TrajectoryAuditReport
 
@@ -26,7 +27,7 @@ code,pre,h1,summary,.row span{overflow-wrap:anywhere}code{font-size:.85rem}
 pre{background:#f4f6f5;padding:.8rem;white-space:pre-wrap}summary{cursor:pointer}
 .row{margin:.65rem 0}.row span:first-child{flex:1 1 11rem}
 .row svg{flex:2 1 10rem;width:100%;max-width:23rem;height:1rem}
-small{color:#455b5e}svg line{stroke:#146159;stroke-width:3}svg circle,svg rect{fill:#146159}
+section>svg{display:block;width:100%;max-width:38rem;height:auto;font:12px system-ui}small{color:#455b5e}svg line{stroke:#146159;stroke-width:3}svg circle,svg rect{fill:#146159}
 """
 
 
@@ -77,6 +78,86 @@ def _intervals(report: OODGateReport) -> str:
     return f"<section><h2>{label} by OOD slice</h2>{''.join(rows)}</section>"
 
 
+def _reliability_curve(report: ReliabilityReport) -> str:
+    ks = sorted(report.ks)
+
+    def x(k: int) -> float:
+        return 235 if ks[0] == ks[-1] else 46 + 378 * (k - ks[0]) / (ks[-1] - ks[0])
+
+    svg = ['<svg role="img" aria-label="Reliability by trial count" viewBox="0 0 460 208">']
+    for pct in (0, 25, 50, 75, 100):
+        y = 151 - pct * 1.25
+        svg.append(
+            f'<path d="M46 {y} H424" stroke="#c9d3d1"/>'
+            f'<text x="40" y="{y + 4}" text-anchor="end">{pct}%</text>'
+        )
+    svg.append('<path d="M46 26 V151 H424" stroke="#324b4e" fill="none"/>')
+    ticks = ks if len(ks) <= 8 else [ks[0], ks[-1]]
+    for k in ticks:
+        svg.append(f'<text x="{x(k):.2f}" y="169" text-anchor="middle">{k}</text>')
+    svg.append('<text x="235" y="194" text-anchor="middle">Trials sampled (k)</text>')
+    for label, rates, color, dash in (
+        ("pass@k", report.overall_pass_at_k, "#146159", ""),
+        ("pass^k", report.overall_pass_hat_k, "#984b21", ' stroke-dasharray="6 3"'),
+    ):
+        points = " ".join(f"{x(k):.2f},{151 - 125 * rates[k]:.2f}" for k in ks)
+        svg.append(
+            f'<polyline points="{points}" fill="none" stroke="{color}" stroke-width="2.5"{dash}/>'
+        )
+        for k in ks:
+            svg.append(
+                f'<rect x="{x(k) - 2:.2f}" y="{149 - 125 * rates[k]:.2f}" width="4" height="4" '
+                f'style="fill:{color}"><title>{label}, k={k}, {rates[k]:.2%}</title></rect>'
+            )
+    return (
+        "<section><h2>Multi-trial reliability</h2>"
+        '<p><b style="color:#146159">pass@k</b> (solid, any pass) &nbsp; '
+        '<b style="color:#984b21">pass^k</b> (dashed, all pass)</p>'
+        + "".join(svg)
+        + "</svg></section>"
+    )
+
+
+def _pareto_panel(report: OODGateReport) -> str:
+    pareto = report.pareto
+    assert pareto is not None
+    rows = []
+    for label, candidate, baseline in (
+        ("Mean quality score", report.global_candidate, report.global_baseline),
+        (
+            "p95 latency (ms)",
+            pareto.candidate.p95_latency_ms,
+            pareto.baseline.p95_latency_ms if pareto.baseline else None,
+        ),
+    ):
+        values = [
+            (key, value)
+            for key, value in (("Baseline", baseline), ("Candidate", candidate))
+            if value is not None
+        ]
+        if not values:
+            rows.append(f"<h3>{label}</h3><p>Measurement unavailable</p>")
+            continue
+        lo = min(0.0, *(v for _, v in values))
+        hi = max(0.0, *(v for _, v in values))
+        scale = 296 / (hi - lo) if hi != lo else 0
+        rows.append(f"<h3>{label}</h3>")
+        for key, value in values:
+            start = 2 + (min(0.0, value) - lo) * scale
+            rows.append(
+                f'<div class="row"><span>{key}</span><svg aria-hidden="true" viewBox="0 0 300 16">'
+                f'<rect x="{start:.2f}" y="2" width="{abs(value) * scale:.2f}" height="12"/></svg>'
+                f"<strong>{value:.4g}</strong></div>"
+            )
+    return (
+        "<section><h2>Pareto quality and latency</h2><p>"
+        + escape(pareto.classification.replace("_", " "))
+        + "</p>"
+        + "".join(rows)
+        + "</section>"
+    )
+
+
 def render_html_report(
     *,
     trajectory_reports: Sequence[TrajectoryAuditReport] = (),
@@ -84,6 +165,7 @@ def render_html_report(
     replay_report: ReplayReport | None = None,
     repair_report: RepairGateReport[Any] | None = None,
     ood_report: OODGateReport | None = None,
+    reliability_report: ReliabilityReport | None = None,
     diff_reports: Sequence[TrajectoryDiffReport] = (),
     title: str = "Agent evaluation audit",
     metadata: Mapping[str, Any] | None = None,
@@ -113,6 +195,10 @@ def render_html_report(
         )
     if ood_report is not None:
         checks.append(("OOD slice results", ood_report.passed, ood_report.model_dump()))
+    if reliability_report is not None:
+        checks.append(
+            ("Trial reliability", reliability_report.passed, reliability_report.model_dump())
+        )
     for d in diff_reports:
         checks.append(
             (f"Divergences / {d.baseline_id} vs {d.candidate_id}", d.identical, d.model_dump())
@@ -160,6 +246,10 @@ def render_html_report(
         )
     if ood_report is not None:
         sections.append(_intervals(ood_report))
+        if ood_report.pareto is not None:
+            sections.append(_pareto_panel(ood_report))
+    if reliability_report is not None:
+        sections.append(_reliability_curve(reliability_report))
     if checks:
         sections.append("<h2>Inspection</h2>")
         for label, ok, data in checks:

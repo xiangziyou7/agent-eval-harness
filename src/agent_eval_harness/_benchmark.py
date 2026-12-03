@@ -1,5 +1,7 @@
 """Deterministic fixtures shared by the installed CLI and the source-tree runner."""
 
+from collections.abc import Sequence
+from math import isclose
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +34,8 @@ from .mcp_verifier import (
     verify_invocation,
     verify_tool_specs,
 )
-from .ood_gate import EvalRecord, OODGateReport, evaluate_ood_gate
+from .ood_gate import EvalRecord, OODGateConfig, OODGateReport, evaluate_ood_gate
+from .reliability import ReliabilityGateConfig, ReliabilityReport, TrialRecord, evaluate_reliability
 from .replay import (
     FaultRule,
     InjectedFault,
@@ -41,7 +44,9 @@ from .replay import (
     ReplayReport,
     ReplayToolProxy,
 )
+from .streaming import RuleRegistry, stream_audit_jsonl
 from .trajectory import (
+    IntegrityViolation,
     Trajectory,
     TrajectoryAuditReport,
     compact_trajectory,
@@ -455,7 +460,8 @@ def _adapters() -> tuple[dict[str, Any], list[TrajectoryAuditReport], list[Traje
         {
             "passed": all(a.passed for a in audits)
             and caught == 3
-            and order_changed and diffs[-1].identical
+            and order_changed
+            and diffs[-1].identical
             and repeat
             and escaped
             and svg,
@@ -473,13 +479,136 @@ def _adapters() -> tuple[dict[str, Any], list[TrajectoryAuditReport], list[Traje
     )
 
 
+def _reliability() -> tuple[dict[str, Any], ReliabilityReport]:
+    trials = [
+        TrialRecord(task_id=name, trial_index=i, slice_name="reference", passed=i < count)
+        for name, count in (("steady", 5), ("mixed", 3), ("failed", 0))
+        for i in range(5)
+    ]
+    report = evaluate_reliability(trials)
+    damaged = [
+        r.model_copy(update={"passed": False}) if r.task_id == "steady" else r for r in trials
+    ]
+    drop = evaluate_reliability(
+        damaged, baseline=trials, config=ReliabilityGateConfig(max_pass_hat_drop=0.1)
+    )
+
+    schema = {
+        "$defs": {"id": {"anyOf": [{"type": "null"}, {"type": "string", "format": "uuid"}]}},
+        "properties": {
+            "id": {"$ref": "#/$defs/id"},
+            "page": {
+                "allOf": [
+                    {"type": "integer"},
+                    {"minimum": 1},
+                    {"oneOf": [{"enum": [1, 2]}, {"enum": [2, 3]}]},
+                ]
+            },
+        },
+        "required": ["id", "page"],
+    }
+    spec = MCPToolSpec(name="lookup", input_schema=schema)
+
+    def issues(identifier: str | None, page: int) -> list[ContractViolation]:
+        return verify_invocation(
+            spec, MCPInvocation(tool_name="lookup", arguments={"id": identifier, "page": page})
+        )
+
+    false_positives = int(not verify_tool_specs([spec]).passed)
+    false_positives += sum(
+        bool(issues(key, page))
+        for key, page in ((None, 1), ("79c645df-5d50-47cc-8f5d-620eb21679a7", 3))
+    )
+    cycle = MCPToolSpec(name="loop", input_schema={"$ref": "#"})
+    traps = [
+        bool(issues("invalid", 1)),
+        bool(issues(None, 2)),
+        bool(issues(None, 0)),
+        any(v.code == "schema_ref_cycle" for v in verify_tool_specs([cycle]).violations),
+    ]
+
+    checked = 0
+
+    def require_user(trace: Trajectory) -> Sequence[IntegrityViolation]:
+        nonlocal checked
+        checked += 1
+        if trace.turns and trace.turns[0].role == "user":
+            return ()
+        return (
+            IntegrityViolation(
+                code="EXPECTED_USER", turn_index=0, severity="error", message="Expected user"
+            ),
+        )
+
+    registry = RuleRegistry()
+    registry.register_trajectory_rule(require_user)
+    audit = stream_audit_jsonl(
+        (
+            canonical({"trajectory_id": str(i), "messages": [{"role": "user", "content": "read"}]})
+            for i in range(500)
+        ),
+        registry=registry,
+    )
+    base = EvalRecord(
+        sample_id="s",
+        group_id="g",
+        slice_name="clean",
+        score=1.0,
+        passed=True,
+        tokens=10,
+        latency_ms=20,
+    )
+    budget = evaluate_ood_gate(
+        [base.model_copy(update={"tokens": 20, "latency_ms": 40})],
+        baseline=[base],
+        config=OODGateConfig(max_mean_token_ratio=1.2, max_p95_latency_ratio=1.25),
+    )
+    rejected = not budget.passed and set(budget.failure_reasons) == {
+        "max_mean_token_ratio",
+        "max_p95_latency_ratio",
+    }
+    expected = all(
+        isclose(value, target)
+        for values, targets in (
+            (report.overall_pass_at_k, (8 / 15, 2 / 3, 2 / 3)),
+            (report.overall_pass_hat_k, (8 / 15, 11 / 30, 1 / 3)),
+        )
+        for value, target in zip(values.values(), targets, strict=True)
+    )
+    return {
+        "passed": report.passed
+        and expected
+        and report.flaky_task_count == 1
+        and not drop.passed
+        and all(traps)
+        and not false_positives
+        and checked == audit.total_trajectories == 500
+        and audit.total_violations == 0
+        and rejected,
+        "ks": list(report.ks),
+        "pass_at_k": list(report.overall_pass_at_k.values()),
+        "pass_hat_k": list(report.overall_pass_hat_k.values()),
+        "flaky_tasks": report.flaky_task_count,
+        "drop_rejected": not drop.passed,
+        "schema_traps": len(traps),
+        "caught": sum(traps),
+        "false_positives": false_positives,
+        "stream_count": audit.total_trajectories,
+        "plugin_calls": checked,
+        "stream_violations": audit.total_violations,
+        "budget_rejected": rejected,
+    }, report
+
+
 def _suite() -> tuple[dict[str, Any], str]:
     trajectory, audits = _trajectory()
     mcp, contracts = _mcp()
     resilience, replay, repairs = _resilience()
     ood, gate = _ood()
     adapters, converted, diffs = _adapters()
+    reliability, trial_report = _reliability()
     summary = {
+        "reliability": reliability,
         "trajectory": trajectory,
         "mcp": mcp,
         "resilience": resilience,
@@ -494,6 +623,7 @@ def _suite() -> tuple[dict[str, Any], str]:
         replay_report=replay,
         repair_report=repairs,
         ood_report=gate,
+        reliability_report=trial_report,
         diff_reports=diffs,
         metadata={"scenarios": summary},
         compaction_chars=(trajectory["original_chars"], trajectory["compact_chars"]),
@@ -514,6 +644,8 @@ def benchmark_table(summary: dict[str, Any]) -> str:
     defects = m["invalid_schemas"] + m["invalid_invocations"]
     caught = m["schemas_caught"] + m["invocations_caught"]
     adapters = summary["adapters"]
+    rel = summary["reliability"]
+    at, hat = ("/".join(f"{v:.3f}" for v in rel[key]) for key in ("pass_at_k", "pass_hat_k"))
     return "\n".join(
         [
             "| Scenario | Observed result |",
@@ -543,6 +675,13 @@ def benchmark_table(summary: dict[str, Any]) -> str:
                 f"{adapters['caught']}/{adapters['drifts']} drifts identified, reordered keys identical "
                 f"{adapters['reordered_identical']}, HTML escaped {adapters['escaped']}, "
                 f"SVG {adapters['svg']}, repeat SHA-256 match {adapters['repeat_match']} |"
+            ),
+            (
+                f"| Reliability, schema composition and streaming | k=1/3/5 pass@k {at}, pass^k {hat}, "
+                f"{rel['flaky_tasks']} flaky task, drop rejected {rel['drop_rejected']}, "
+                f"{rel['caught']}/{rel['schema_traps']} schema traps caught, {rel['false_positives']} false positives, "
+                f"{rel['stream_count']} traces, {rel['plugin_calls']} plugin calls, {rel['stream_violations']} findings, "
+                f"budget rejected {rel['budget_rejected']} |"
             ),
         ]
     )
