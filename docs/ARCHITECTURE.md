@@ -1,4 +1,4 @@
-# Agent evaluation harness v1.1.0
+# Agent evaluation harness v1.2.0
 
 The CLI, Python API and composite action use the same offline evaluators. Python 3.11+ and Pydantic 2.7+ (within major version 2) provide the runtime. The benchmark constructs its evidence locally.
 
@@ -14,7 +14,11 @@ The CLI, Python API and composite action use the same offline evaluators. Python
 | `ood_gate`, `reliability` | Pair held-out observations by sample identity and group repeated trials by task. | Slice, significance and reliability reports |
 | `registry` | Treat append order as run order and require a unique run ID. A sibling lock serializes writers. Each append validates existing rows before atomically replacing the ledger. | UTF-8 JSONL snapshots and trend report |
 | `calibration` | Pair ratings by item and compare reversed presentations by candidate ID. | Judge agreement, reliability bins, bias and gate decisions |
-| `schemas`, `html_report` | Export nine serialization schemas in Draft 2020-12. The index hashes the exact UTF-8 bytes including the final LF. HTML escapes evidence and embeds its SVGs. | Versioned schema bundle and standalone HTML |
+| `rubric` | Normalize each criterion on its declared scale, apply weights, then check vetoes. Match judges by item and evaluator ID. | Per-rating decisions, pair counts and judge agreement |
+| `power` | Plan equal-sized arms under a declared effect and covariance. Use pilot scores to estimate achievable power at existing arm sizes. | Sample size, achieved power, detectable effect and assumptions |
+| `schemas`, `html_report` | Export eleven Draft 2020-12 schemas. The index hashes the exact UTF-8 bytes including the final LF. HTML escapes evidence and embeds its SVGs. | Versioned schema bundle and standalone HTML |
+
+The eight v1.0.0 artifacts and the v1.1.0 calibration artifact retain their original serialized schemas. The two new schemas carry artifact version `1.2.0`. The bundle index uses the existing `1.0.0` index format.
 
 An OTLP import retains nanosecond timestamps in span metadata and computes latency from their integer difference. Resource-level agent identity provides a fallback for spans. Prompts appear at span start and completions at span end. Sorted event times and span IDs provide reproducible ordering. A tool call and its recorded output form one exchange at the tool start, including when tools overlap. A missing output leaves an open call for the integrity audit. When a batch contains multiple trace IDs, the adapter emits each trace contiguously and prefixes span, parent and call IDs with the trace ID and a slash. Span metadata retains the source IDs. A single-trace batch keeps the original IDs.
 
@@ -29,6 +33,20 @@ An OTLP import retains nanosecond timestamps in span metadata and computes laten
 The action passes an argument vector to the same CLI process and propagates its exit status. Consumers can verify schema files against `index.json` before validating JSON artifacts.
 
 ## Statistical methodology
+
+### Rubric scoring
+
+Each valid rating receives the sum of `weight * (score - min) / (max - min)` divided by total weight. Decimal inputs are converted to rational values for threshold comparisons before the score is serialized as a float. Equality passes both weighted and veto thresholds. A missing, extra or out-of-range criterion produces a failed rating with score zero and named diagnostics. Nonfinite inputs and duplicate item/evaluator identities are invalid. A veto always fails the rating. With `require_all_vetoes=False`, the report records the first veto in criterion-ID order.
+
+Agreement pools every unordered pair of evaluators on each shared item. For each criterion the denominator is the number of pairs, and absolute differences and tolerance use the original score units. An item with three judges contributes three pairs. Singletons contribute none. The pass/fail concordance includes veto decisions. Invalid ratings or a lack of shared items produce an error.
+
+### Power planning
+
+The planner uses an equal-arm normal approximation with variance evaluated at the design alternative. For binary scores the alternative single-trial rate is the baseline minus the requested absolute drop. For pass@k, independent trials within a prompt give endpoint probability `1 - (1-p)^k`. Sample counts refer to independent prompts per arm. The paired correlation applies to prompt-level endpoints and must be feasible for their marginal rates. For continuous outcomes supply `baseline_sd` and `candidate_sd` in score units.
+
+For arm standard deviations a and b, the difference has standard error `sqrt((a*a + b*b - 2*rho*a*b) / n)`. With standardized effect d and critical value z, power is Φ(d−z) for one tail, plus Φ(−d−z) for a two-sided test. The standard library implements the AS 241 inverse normal quantile. The planner finds the smallest integer n reaching target power, then inverts the power function at that n for the detectable drop on the original scale. Sparse expected binary counts carry an approximation warning.
+
+The pilot calculation estimates independent-arm variance as `s_a²/n_a + s_b²/n_b`. For aligned pairs it uses sample variance of within-prompt differences divided by the number of pairs. Specify a decision-relevant effect before looking at scores. Omitting the effect uses the observed difference and sets `observed_effect`. Zero empirical variance yields an indeterminate power estimate and a conservative underpowered flag.
 
 - **Agreement.** Cohen's kappa estimates chance agreement using the two empirical rater marginals. Linear and quadratic weights use rank gaps among observed categories in ascending numeric or lexical order. Fleiss' kappa uses pooled category frequencies and a fixed rater count. For Krippendorff's alpha, items with at least two observations contribute ordered coincidences with weight 1/(m-1) for m observed ratings. Expected disagreement draws two pooled ratings without replacement. Ordinal distance is squared distance between pooled category midranks. Interval distance is squared score difference. A constant shared class scores one. Missing all pairable evidence raises an input error.
 - **Probability calibration.** Confidence estimates the probability of outcome 1. Equal-width bins include their lower bound and the final bin includes 1. ECE weights absolute bin gaps by sample count, MCE takes the largest occupied-bin gap, and Brier averages squared probability errors over individual observations. Empty bins carry null means. The reliability diagram plots occupied bins against the identity line.

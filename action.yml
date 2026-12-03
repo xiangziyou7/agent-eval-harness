@@ -2,7 +2,7 @@ name: Agent evaluation harness
 description: Run offline agent evaluations, import OTLP spans and check run trends.
 inputs:
   command:
-    description: One of audit, ood-gate, reliability, calibrate-judge, handoffs, fuzz-mcp, trend, import-otlp or benchmark.
+    description: One of audit, ood-gate, reliability, calibrate-judge, score-rubric, plan-power, handoffs, fuzz-mcp, trend, import-otlp or benchmark.
     default: benchmark
   args:
     description: CLI arguments as a JSON array of strings.
@@ -36,7 +36,7 @@ runs:
         import sys
 
         command = os.environ["AEH_COMMAND"]
-        if command not in {"audit", "ood-gate", "reliability", "calibrate-judge", "handoffs", "benchmark", "fuzz-mcp", "trend", "import-otlp"}:
+        if command not in {"audit", "ood-gate", "reliability", "calibrate-judge", "score-rubric", "plan-power", "handoffs", "benchmark", "fuzz-mcp", "trend", "import-otlp"}:
             sys.exit("Unknown evaluation command")
         args = json.loads(os.environ["AEH_ARGS"])
         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):

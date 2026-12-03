@@ -82,6 +82,13 @@ from .ood_gate import (
     render_markdown_report,
 )
 from .otlp import from_otlp_json
+from .power import (
+    GatePowerReport,
+    PowerPlanReport,
+    PowerPlanRequest,
+    evaluate_gate_power,
+    plan_eval_sample_size,
+)
 from .registry import EvalRunRegistry, EvalRunSnapshot, TrendAlert, TrendReport
 from .reliability import (
     ReliabilityGateConfig,
@@ -107,6 +114,17 @@ from .replay import (
     ReplayTape,
     ReplayToolProxy,
 )
+from .rubric import (
+    CriterionAgreement,
+    EvalRubric,
+    RubricAgreementReport,
+    RubricCriterion,
+    RubricEvaluationReport,
+    RubricItemResult,
+    RubricScoreInput,
+    evaluate_rubric,
+    evaluate_rubric_agreement,
+)
 from .schemas import SCHEMA_VERSION, export_artifact_schemas, write_schema_bundle
 from .streaming import (
     MCPInvocationRule,
@@ -131,7 +149,7 @@ from .trajectory import (
     verify_trajectory_integrity,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -149,14 +167,17 @@ __all__ = [
     "ConfidenceCalibration",
     "ContractReport",
     "ContractViolation",
+    "CriterionAgreement",
     "DivergenceKind",
     "EvalRecord",
+    "EvalRubric",
     "EvalRunRegistry",
     "EvalRunSnapshot",
     "ExecutionBudget",
     "FaultRule",
     "FuzzCase",
     "FuzzSuiteResult",
+    "GatePowerReport",
     "HalfOpenCircuitBreaker",
     "HandoffAuditReport",
     "HandoffDefect",
@@ -182,6 +203,8 @@ __all__ = [
     "PairwiseJudgment",
     "ParetoMetrics",
     "ParetoSummary",
+    "PowerPlanReport",
+    "PowerPlanRequest",
     "RecordedStep",
     "RecordedToolError",
     "RecordingToolProxy",
@@ -196,6 +219,11 @@ __all__ = [
     "ReplayReport",
     "ReplayTape",
     "ReplayToolProxy",
+    "RubricAgreementReport",
+    "RubricCriterion",
+    "RubricEvaluationReport",
+    "RubricItemResult",
+    "RubricScoreInput",
     "RuleRegistry",
     "SliceReliability",
     "SliceResult",
@@ -225,8 +253,11 @@ __all__ = [
     "diff_trajectories",
     "diff_trajectory_pairs",
     "evaluate_calibration",
+    "evaluate_gate_power",
     "evaluate_ood_gate",
     "evaluate_reliability",
+    "evaluate_rubric",
+    "evaluate_rubric_agreement",
     "expected_calibration_error",
     "export_artifact_schemas",
     "fleiss_kappa",
@@ -241,6 +272,7 @@ __all__ = [
     "krippendorffs_alpha",
     "load_trajectory_jsonl",
     "load_trial_records_jsonl",
+    "plan_eval_sample_size",
     "render_html_report",
     "render_markdown_report",
     "stream_audit_jsonl",

@@ -31,6 +31,7 @@ from .mcp_verifier import (
 )
 from .ood_gate import EvalRecord, OODGateConfig, evaluate_ood_gate, render_markdown_report
 from .otlp import from_otlp_json
+from .power import PowerPlanReport, PowerPlanRequest, plan_eval_sample_size
 from .registry import EvalRunRegistry
 from .reliability import (
     ReliabilityGateConfig,
@@ -38,6 +39,7 @@ from .reliability import (
     evaluate_reliability,
     load_trial_records_jsonl,
 )
+from .rubric import EvalRubric, RubricEvaluationReport, RubricScoreInput, evaluate_rubric
 from .schemas import write_schema_bundle
 from .trajectory import (
     Trajectory,
@@ -99,6 +101,14 @@ def _parser() -> argparse.ArgumentParser:
     calibration.add_argument("--min-kappa", type=float, default=defaults.min_kappa)
     calibration.add_argument("--max-position-bias", type=float, default=defaults.max_position_bias)
     calibration.add_argument("--max-ece", type=float, default=defaults.max_ece)
+    rubric = subs.add_parser("score-rubric", help="apply a rubric to evaluator ratings")
+    rubric.add_argument("--rubric", required=True, type=Path, help="rubric JSON")
+    rubric.add_argument("--input", required=True, type=Path, help="one rating per JSONL line")
+    power = subs.add_parser("plan-power", help="plan the sample size for an evaluation gate")
+    power.add_argument("--input", required=True, type=Path, help="power plan request JSON")
+    for command in (rubric, power):
+        command.add_argument("--json", action="store_true")
+        command.add_argument("--out", type=Path, help="save the report as JSON")
     bench = subs.add_parser("benchmark", help="run the offline reference suite")
     bench.add_argument("--out-dir", type=Path, default=Path("benchmark-results"))
     bench.add_argument("--check", action="store_true")
@@ -115,6 +125,8 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument("--invocations", type=Path)
     report.add_argument("--reliability", type=Path, help="trial JSONL or reliability report JSON")
     report.add_argument("--calibration", type=Path, help="saved calibration audit JSON")
+    report.add_argument("--rubric", type=Path, help="saved rubric evaluation JSON")
+    report.add_argument("--power", type=Path, help="saved power plan JSON")
     report.add_argument("--from-benchmark", action="store_true")
     otlp = subs.add_parser("import-otlp", help="convert an OTLP trace export")
     otlp.add_argument("otlp_json", type=Path)
@@ -222,6 +234,8 @@ def _write_report(args: argparse.Namespace) -> None:
                 args.invocations,
                 args.reliability,
                 args.calibration,
+                args.rubric,
+                args.power,
             )
         ):
             raise ValueError("--from-benchmark uses the bundled fixtures exclusively")
@@ -232,7 +246,15 @@ def _write_report(args: argparse.Namespace) -> None:
         if args.invocations and not args.mcp_tools:
             raise ValueError("--invocations requires --mcp-tools")
         if not any(
-            (args.trajectory, args.baseline, args.mcp_tools, args.reliability, args.calibration)
+            (
+                args.trajectory,
+                args.baseline,
+                args.mcp_tools,
+                args.reliability,
+                args.calibration,
+                args.rubric,
+                args.power,
+            )
         ):
             raise ValueError("supply an audit input or --from-benchmark")
         audits = []
@@ -244,6 +266,12 @@ def _write_report(args: argparse.Namespace) -> None:
                 raise ValueError("trajectory file contains no records")
         html = render_html_report(
             trajectory_reports=audits,
+            rubric_report=RubricEvaluationReport.model_validate_json(args.rubric.read_bytes())
+            if args.rubric
+            else None,
+            power_report=PowerPlanReport.model_validate_json(args.power.read_bytes())
+            if args.power
+            else None,
             calibration_report=CalibrationAuditReport.model_validate_json(
                 args.calibration.read_bytes()
             )
@@ -291,7 +319,41 @@ def _run(args: argparse.Namespace) -> int:
         write_text(args.out, "".join(line + "\n" for line in lines))
         return 0
     data: Any
-    if args.command == "import-otlp":
+    if args.command == "score-rubric":
+        rubric = EvalRubric.model_validate_json(args.rubric.read_bytes())
+        result = evaluate_rubric(
+            rubric, (RubricScoreInput.model_validate(row) for _, row in jsonl(args.input))
+        )
+        passed, data = result.passed, result.model_dump()
+        rating_lines = [f"Rubric {'PASS' if passed else 'FAIL'} / {len(result.results)} ratings"]
+        for rating in result.results:
+            details = [
+                f"{kind}={','.join(ids)}"
+                for kind, ids in (
+                    ("veto", rating.veto_failures),
+                    ("missing", rating.missing_criteria),
+                    ("unknown", rating.unknown_criteria),
+                    ("invalid", rating.invalid_scores),
+                )
+                if ids
+            ]
+            rating_lines.append(
+                f"{rating.item_id} / {rating.evaluator_id} "
+                f"{'PASS' if rating.passed else 'FAIL'} {rating.weighted_score:.6f} "
+                + " ".join(details)
+            )
+        human = "\n".join(rating_lines)
+        if args.out:
+            write_text(args.out, canonical(data) + "\n")
+    elif args.command == "plan-power":
+        plan = plan_eval_sample_size(PowerPlanRequest.model_validate_json(args.input.read_bytes()))
+        passed, data = True, plan.model_dump()
+        human = f"{plan.recommendation} Achieved power {plan.achieved_power:.4f}"
+        if plan.warning_flags:
+            human += "\n" + ", ".join(plan.warning_flags)
+        if args.out:
+            write_text(args.out, canonical(data) + "\n")
+    elif args.command == "import-otlp":
         paths = [p.resolve() for p in (args.otlp_json, args.out_spans, args.out_trajectory) if p]
         if len(set(paths)) != len(paths):
             raise ValueError("input and output paths must be distinct")
@@ -459,6 +521,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return _run(args)
     except ValidationError as exc:
+        if args.command in ("score-rubric", "plan-power"):
+            for error in exc.errors(include_input=False):
+                path = ".".join(map(str, error["loc"])) or "input"
+                print(f"aeh: {path}: {error['msg']}", file=sys.stderr)
+            return 2
         fields = ", ".join(".".join(map(str, e["loc"])) for e in exc.errors(include_input=False))
         print(f"aeh: invalid input at {fields}", file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

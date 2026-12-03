@@ -10,8 +10,10 @@ from .handoff import HandoffAuditReport
 from .mcp_fuzzer import FuzzSuiteResult
 from .mcp_verifier import MCPAuditReport
 from .ood_gate import OODGateResult
+from .power import PowerPlanReport
 from .registry import EvalRunSnapshot, TrendReport
 from .reliability import ReliabilityReport
+from .rubric import RubricEvaluationReport
 from .trajectory import TrajectoryAuditReport
 
 SCHEMA_VERSION = "1.0.0"
@@ -22,7 +24,9 @@ _MODELS: dict[str, type[Model]] = {
     "HandoffAuditReport": HandoffAuditReport,
     "MCPAuditReport": MCPAuditReport,
     "OODGateResult": OODGateResult,
+    "PowerPlanReport": PowerPlanReport,
     "ReliabilityReport": ReliabilityReport,
+    "RubricEvaluationReport": RubricEvaluationReport,
     "TrajectoryAuditReport": TrajectoryAuditReport,
     "TrendReport": TrendReport,
 }
@@ -36,7 +40,11 @@ def export_artifact_schemas() -> dict[str, dict[str, Any]]:
             {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "title": name,
-                "x-aeh-schema-version": SCHEMA_VERSION,
+                "x-aeh-schema-version": (
+                    "1.2.0"
+                    if model in (PowerPlanReport, RubricEvaluationReport)
+                    else SCHEMA_VERSION
+                ),
             }
         )
         result[name] = json.loads(canonical(schema))

@@ -1,4 +1,4 @@
-# agent-eval-harness
+# agent-eval-harness v1.2.0
 
 [English](README.md)
 
@@ -95,6 +95,37 @@ assert report.passed and report.final_output == "INDEX"
 
 向回放器传入 `ExecutionBudget` 或 `BudgetTracker` 可限制调用次数。调用方负责向跟踪器提供 token 用量和费用，耗时限额在准入时检查。熔断器按实例统计调用。`with breaker.probe()` 会记录成功、异常和取消。修复流程通过 `MonotonicRepairGate.run` 接收确定性的 `RepairTool` 和校验函数。工具处理状态副本，报告记录保留量检查、评分排序结果和最终提交的状态。
 
+## v1.2.0 多指标评分与样本量规划
+
+将以下评分规则保存为 `rubric.json`。每项指标使用自己的原始量表和正权重，否决阈值也按原始量表判定。
+
+```json
+{"id":"answer","version":"1","pass_threshold":0.7,"criteria":[
+  {"id":"quality","name":"Quality","weight":4,"min_score":0,"max_score":10},
+  {"id":"support","name":"Evidence","weight":1,"min_score":0,"max_score":1,"veto_threshold":0.5}
+]}
+```
+
+在 `ratings.jsonl` 中每行写入一条评分。下例加权得分为 0.88，但证据项低于 0.5。命令返回退出码 1，报告将 `support` 列为否决项。
+
+```json
+{"item_id":"answer-1","evaluator_id":"judge-a","criterion_scores":{"quality":10,"support":0.4}}
+```
+
+将以下设计保存为 `design.json`，用于检测单次通过率从 50% 降至 40% 的回归。双侧显著性水平为 0.05，目标功效为 0.80。按给定相关系数，需要 193 对共享提示词。独立设计需要每组 385 个提示词。
+
+```json
+{"baseline_rate":0.5,"min_detectable_effect":0.1,"paired_correlation":0.5}
+```
+
+```sh
+aeh score-rubric --rubric rubric.json --input ratings.jsonl --out scores.json --json
+aeh plan-power --input design.json --out power.json --json
+aeh report --rubric scores.json --power power.json --out gate.html
+```
+
+用 `evaluate_rubric_agreement(rubric, ratings, tolerance=0.1)` 对照同一条目上不同评审者的判断。比较连续得分均值时，在规划请求中提供两组标准差。对逐项对齐的先导样本调用 `evaluate_gate_power(baseline, candidate, paired=True, min_detectable_effect=0.1)`，可估计当前样本量对预设回归幅度的检测功效。
+
 ## v1.1.0 评审模型校准
 
 将下例保存为 `judge.json`。同一对候选输出分别以正序和逆序展示。两次记录使用相同的候选 ID 和长度单位，`winner` 表示获胜输出在本次展示中的位置。
@@ -129,7 +160,7 @@ aeh trend runs.jsonl --window 5 --max-score-drop 0.02 --json
 aeh export-schemas --out-dir contracts
 ```
 
-导入 OTLP JSON 的资源和作用域批次，可同时检查智能体交接与工具调用。每次评估结束后，用 `EvalRunRegistry(path).append(snapshot)` 追加一个 `EvalRunSnapshot`。趋势门禁将最新得分、成本和延迟与前序运行对照。Python 接口还支持切片得分下限。导出目录包含九种产物的 Schema 和 SHA-256 索引。场景 8 验证链路导入、漂移告警、恢复通过和重复导出。运行时仅依赖 `pydantic>=2.7,<3`。[系统架构与统计方法](docs/ARCHITECTURE.md)
+导入 OTLP JSON 的资源和作用域批次，可同时检查智能体交接与工具调用。每次评估结束后，用 `EvalRunRegistry(path).append(snapshot)` 追加一个 `EvalRunSnapshot`。趋势门禁将最新得分、成本和延迟与前序运行对照。Python 接口还支持切片得分下限。导出目录包含十一种产物的 Schema 和 SHA-256 索引。场景 8 验证链路导入、漂移告警、恢复通过和重复导出。运行时仅依赖 `pydantic>=2.7,<3`。[系统架构与统计方法](docs/ARCHITECTURE.md)
 
 ## v0.4.0 多智能体交接、配对显著性与工具合约测试
 
@@ -166,7 +197,7 @@ steps:
       python-version: '3.11'
 ```
 
-Action 还接受 `audit`、`ood-gate`、`reliability`、`calibrate-judge`、`handoffs`、`fuzz-mcp`、`trend` 及 `import-otlp`。参数使用 JSON 字符串数组。`audit` 和 `ood-gate` 分别是现有 CLI 命令 `verify-trajectory` 和 `gate` 的别名。
+Action 还接受 `audit`、`ood-gate`、`reliability`、`calibrate-judge`、`score-rubric`、`plan-power`、`handoffs`、`fuzz-mcp`、`trend` 及 `import-otlp`。参数使用 JSON 字符串数组。`audit` 和 `ood-gate` 分别是现有 CLI 命令 `verify-trajectory` 和 `gate` 的别名。
 
 ## v0.3.0 多次试验与资源预算
 
@@ -219,8 +250,10 @@ MCP 校验器解析内部 JSON Pointer，检查各分支的悬空与循环引用
 | Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 | Reliability, schema composition and streaming | k=1/3/5 pass@k 0.533/0.667/0.667, pass^k 0.533/0.367/0.333, 1 flaky task, drop rejected True, 4/4 schema traps caught, 0 false positives, 500 traces, 500 plugin calls, 0 findings, budget rejected True |
 | Multi-agent handoffs, permutation significance and MCP fuzzing | 3 spans, depth 1, 2/2 defects caught, 256 exact permutations, two-sided p 0.0078125, MDE 0.06618, 2 valid and 6 invalid cases, 0 mismatches |
-| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 9 schemas, repeat checksum match True |
+| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 11 schemas, repeat checksum match True |
 | LLM-Judge calibration, Krippendorff alpha & A/B position-bias gate | kappa 0.6667, alpha 0.4000, ECE 0.0500, position bias rejected True, 1 cycle detected |
+| Rubric veto and agreement | score 0.88 vetoed, 3 judge pairs, 33.3% concordance |
+| Eval gate power planning | 385 independent samples per arm, 193 matched pairs, pilot underpowered True |
 
 表格直接取自基准输出。轨迹场景统计消息正文、规范化参数和工具结果的字符数，保留比例的分母为压缩前字符数。OOD 负对照分别引入跨集合组别泄漏和仅发生在对抗切片的退化。置信区间按样本配对差值进行百分位自助法估计。这些数值对应仓库内的合成场景。
 

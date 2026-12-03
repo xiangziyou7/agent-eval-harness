@@ -7,12 +7,14 @@ import pytest
 from jsonschema import Draft202012Validator
 
 import agent_eval_harness as aeh
-from agent_eval_harness._benchmark import _calibration, _otlp_payload
+from agent_eval_harness._benchmark import _calibration, _otlp_payload, _power_plan, _rubric
 from agent_eval_harness._core import canonical
 from agent_eval_harness.cli import _parser, main
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = {
+    "PowerPlanReport",
+    "RubricEvaluationReport",
     "CalibrationAuditReport",
     "TrajectoryAuditReport",
     "MCPAuditReport",
@@ -49,6 +51,8 @@ def artifacts(tmp_path):
     ledger = aeh.EvalRunRegistry(tmp_path / "ledger")
     run = ledger.append(run_snapshot())
     return {
+        "PowerPlanReport": _power_plan()[1],
+        "RubricEvaluationReport": _rubric()[1],
         "CalibrationAuditReport": _calibration()[1],
         "TrajectoryAuditReport": aeh.verify_trajectory_integrity(turns),
         "MCPAuditReport": aeh.verify_tool_specs([specs]),
@@ -71,7 +75,10 @@ def test_schema_validates_real_record_and_rejects_corruption(name, artifacts):
     schemas = aeh.export_artifact_schemas()
     assert list(schemas) == sorted(NAMES)
     schema = schemas[name]
-    assert schema["x-aeh-schema-version"] == aeh.SCHEMA_VERSION == "1.0.0"
+    if name in ("PowerPlanReport", "RubricEvaluationReport"):
+        assert schema["x-aeh-schema-version"] == "1.2.0"
+    else:
+        assert schema["x-aeh-schema-version"] == aeh.SCHEMA_VERSION == "1.0.0"
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema)
     record = json.loads(artifacts[name].model_dump_json())
@@ -98,6 +105,9 @@ def test_bundle_checksums_and_canonical_files(tmp_path):
 # Each row specifies literal arguments, process status and an observable output token.
 # File-producing commands have success and input/output errors. Only gates return 1.
 CASES = [
+    ("score-rubric --rubric rubric --input rating --json", 0, '"weighted_score":1.0'),
+    ("score-rubric --rubric rubric --input missing-rating", 1, "missing=q"),
+    ("plan-power --input design --json", 0, '"required_samples_per_arm":385'),
     ("calibrate-judge --input judge --json", 0, '"passed":true'),
     ("calibrate-judge --input judge --max-ece 0", 1, "max_ece"),
     ("calibrate-judge --input broken", 2, "aeh:"),
@@ -155,6 +165,17 @@ def test_golden_cli(args, code, token, tmp_path, monkeypatch, capsys):
     rows = {"sample_id": "s", "group_id": "g", "slice_name": "test", "passed": True, "score": 1}
     trial = {"task_id": "s", "trial_index": 0, "slice_name": "test", "passed": False}
     fixtures = {
+        "rubric": {
+            "id": "r",
+            "version": "1",
+            "criteria": [
+                {"id": "q", "name": "quality", "weight": 1, "min_score": 0, "max_score": 1}
+            ],
+            "pass_threshold": 1,
+        },
+        "rating": {"item_id": "i", "evaluator_id": "j", "criterion_scores": {"q": 1}},
+        "missing-rating": {"item_id": "i", "evaluator_id": "j", "criterion_scores": {}},
+        "design": {"baseline_rate": 0.5, "min_detectable_effect": 0.1},
         "judge": {
             "rater_a": [0, 1],
             "rater_b": [0, 1],

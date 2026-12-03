@@ -13,8 +13,10 @@ from .handoff import HandoffAuditReport
 from .mcp_fuzzer import FuzzSuiteResult
 from .mcp_verifier import ContractReport
 from .ood_gate import OODGateReport, PairedSignificanceReport
+from .power import PowerPlanReport
 from .reliability import ReliabilityReport
 from .replay import ReplayReport
+from .rubric import RubricEvaluationReport
 from .trajectory import TrajectoryAuditReport
 
 _STYLE = """
@@ -241,6 +243,8 @@ def render_html_report(
     ood_report: OODGateReport | None = None,
     reliability_report: ReliabilityReport | None = None,
     calibration_report: CalibrationAuditReport | None = None,
+    rubric_report: RubricEvaluationReport | None = None,
+    power_report: PowerPlanReport | None = None,
     handoff_report: HandoffAuditReport | None = None,
     significance: PairedSignificanceReport | None = None,
     fuzz_result: FuzzSuiteResult | None = None,
@@ -253,6 +257,8 @@ def render_html_report(
 ) -> str:
     """Fingerprint the title and displayed evidence, including optional before/after char totals."""
     checks: list[tuple[str, bool, Any]] = []
+    if rubric_report is not None:
+        checks.append(("Rubric ratings", rubric_report.passed, rubric_report.model_dump()))
     if calibration_report is not None:
         checks.append(
             ("Judge calibration", calibration_report.passed, calibration_report.model_dump())
@@ -301,6 +307,7 @@ def render_html_report(
                 "checks": checks,
                 "metadata": info,
                 "compaction_chars": compaction_chars,
+                **({"power_plan": power_report.model_dump()} if power_report else {}),
                 **({"significance": significance.model_dump()} if significance else {}),
                 **({"trend_scores": list(trend_scores)} if trend_scores else {}),
                 **({"contract_counts": dict(contract_counts)} if contract_counts else {}),
@@ -320,6 +327,40 @@ def render_html_report(
             f"</div><p>Report SHA-256 <code>{fingerprint}</code></p></header>"
         )
     ]
+    if rubric_report is not None:
+        results = rubric_report.results
+        sections.append(
+            _bars(
+                "Rubric decisions",
+                {
+                    "Passed": sum(r.passed for r in results),
+                    "Failed": sum(not r.passed for r in results),
+                    "Ratings with a veto": sum(bool(r.veto_failures) for r in results),
+                },
+            )
+        )
+    if power_report is not None:
+        rows = []
+        for label, rate in (
+            ("Target power", power_report.request.target_power),
+            ("Achieved power", power_report.achieved_power),
+        ):
+            rows.append(
+                f'<div class="row"><span>{label}</span><svg aria-hidden="true" '
+                f'viewBox="0 0 100 12" preserveAspectRatio="none">'
+                f'<rect width="{rate * 100:.5f}" height="12"/></svg>'
+                f"<strong>{rate:.2%}</strong></div>"
+            )
+        sections.append(
+            "<section><h2>Sample size and power</h2><p>"
+            + escape(power_report.recommendation)
+            + "</p>"
+            + "".join(rows)
+            + "</section>"
+        )
+        sections.append(
+            _panel("Power planning assumptions and warnings", power_report.model_dump())
+        )
     if trajectory_reports or diff_reports:
         sections.append(
             _bars(

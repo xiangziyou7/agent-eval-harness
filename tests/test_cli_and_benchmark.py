@@ -141,6 +141,8 @@ def test_benchmark_entry_points_and_readme_metrics(tmp_path, monkeypatch, capsys
         "handoffs",
         "otlp",
         "calibration",
+        "rubric_veto_and_agreement",
+        "eval_gate_power_planning",
     }
     assert (
         live["ood"]["manifest_sha256"]
@@ -151,9 +153,9 @@ def test_benchmark_entry_points_and_readme_metrics(tmp_path, monkeypatch, capsys
     assert live == report["scenarios"]
     h = live["handoffs"]
     o = live["otlp"]
-    assert (o["spans"], o["turns"], o["defects"], o["runs"], o["schemas"]) == (2, 4, 0, 6, 9)
+    assert (o["spans"], o["turns"], o["defects"], o["runs"], o["schemas"]) == (2, 4, 0, 6, 11)
     assert o["drift_rejected"] and o["healthy_passed"] and o["repeat_match"]
-    assert len(o["checksums"]) == 9
+    assert len(o["checksums"]) == 11
     assert live["calibration"]["bias_rejected"] and live["calibration"]["cyclic_triads"] == 1
     assert h["caught"] == 2 and h["p_two_sided"] == 2 / h["permutations"]
     assert h["mde"] > 0 and h["invalid"] > 0 and h["mismatches"] == 0
@@ -172,7 +174,7 @@ def test_version_and_exports():
     assert (
         aeh.__version__
         == tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-        == "1.1.0"
+        == "1.2.0"
     )
     assert all(hasattr(aeh, name) for name in aeh.__all__)
     assert aeh.OODGateReport is aeh.OODGateResult
@@ -244,7 +246,9 @@ def test_ood_alias_and_significance_option(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("exit_code,status", [(0, "PASS"), (1, "FAIL"), (2, "ERROR")])
-@pytest.mark.parametrize("command", ["handoffs", "trend", "import-otlp", "calibrate-judge"])
+@pytest.mark.parametrize(
+    "command", ["handoffs", "trend", "import-otlp", "calibrate-judge", "score-rubric", "plan-power"]
+)
 def test_composite_action_invokes_literal_arguments_and_propagates_status(
     tmp_path, monkeypatch, exit_code, status, command
 ):

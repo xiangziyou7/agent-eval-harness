@@ -53,6 +53,7 @@ from .ood_gate import (
     evaluate_ood_gate,
 )
 from .otlp import from_otlp_json
+from .power import PowerPlanReport, PowerPlanRequest, evaluate_gate_power, plan_eval_sample_size
 from .registry import EvalRunRegistry, EvalRunSnapshot
 from .reliability import ReliabilityGateConfig, ReliabilityReport, TrialRecord, evaluate_reliability
 from .replay import (
@@ -62,6 +63,14 @@ from .replay import (
     ReplayDriver,
     ReplayReport,
     ReplayToolProxy,
+)
+from .rubric import (
+    EvalRubric,
+    RubricCriterion,
+    RubricEvaluationReport,
+    RubricScoreInput,
+    evaluate_rubric,
+    evaluate_rubric_agreement,
 )
 from .schemas import write_schema_bundle
 from .streaming import RuleRegistry, stream_audit_jsonl
@@ -756,7 +765,7 @@ def _otlp() -> dict[str, Any]:
         and healthy.passed
         and healthy.total_runs == 6
         and observed_scores == scores
-        and len(checksums) == 9
+        and len(checksums) == 11
         and same
         and verified,
         "spans": len(spans),
@@ -834,6 +843,71 @@ def _calibration() -> tuple[dict[str, Any], CalibrationAuditReport]:
     }, report
 
 
+def _rubric() -> tuple[dict[str, Any], RubricEvaluationReport]:
+    rubric = EvalRubric(
+        id="answer",
+        version="1",
+        pass_threshold=0.7,
+        criteria=(
+            RubricCriterion(id="quality", name="Quality", weight=4, min_score=0, max_score=10),
+            RubricCriterion(
+                id="support",
+                name="Evidence",
+                weight=1,
+                min_score=0,
+                max_score=1,
+                veto_threshold=0.5,
+            ),
+        ),
+    )
+    rows = [
+        RubricScoreInput(
+            item_id="answer-1",
+            evaluator_id=judge,
+            criterion_scores={"quality": 10, "support": score},
+        )
+        for judge, score in (("a", 0.4), ("b", 0.5), ("c", 0.5))
+    ]
+    report = evaluate_rubric(rubric, rows)
+    agreement = evaluate_rubric_agreement(rubric, rows, tolerance=0.1)
+    first = report.results[0]
+    support = agreement.per_criterion["support"]
+    return {
+        "passed": not report.passed
+        and first.weighted_score == 0.88
+        and first.veto_failures == ("support",)
+        and not first.passed
+        and all(r.passed for r in report.results[1:])
+        and agreement.pairs == 3
+        and agreement.pass_fail_concordance == 1 / 3
+        and support.exact_agreement == 1 / 3
+        and support.within_tolerance_agreement == 1
+        and isclose(support.mean_absolute_disagreement, 1 / 15),
+        "vetoed_score": first.weighted_score,
+        "pair_count": agreement.pairs,
+        "concordance": agreement.pass_fail_concordance,
+    }, report
+
+
+def _power_plan() -> tuple[dict[str, Any], PowerPlanReport]:
+    independent = plan_eval_sample_size(
+        PowerPlanRequest(baseline_rate=0.5, min_detectable_effect=0.1)
+    )
+    paired = plan_eval_sample_size(
+        PowerPlanRequest(baseline_rate=0.5, min_detectable_effect=0.1, paired_correlation=0.5)
+    )
+    pilot = evaluate_gate_power([0, 1] * 4, [0, 1] * 3 + [0, 0], min_detectable_effect=0.1)
+    return {
+        "passed": independent.required_samples_per_arm == 385
+        and paired.required_samples_per_arm == 193
+        and paired.achieved_power >= 0.8
+        and pilot.underpowered,
+        "independent_n": independent.required_samples_per_arm,
+        "paired_n": paired.required_samples_per_arm,
+        "pilot_underpowered": pilot.underpowered,
+    }, paired
+
+
 def _suite() -> tuple[dict[str, Any], str]:
     trajectory, audits = _trajectory()
     mcp, contracts = _mcp()
@@ -843,6 +917,8 @@ def _suite() -> tuple[dict[str, Any], str]:
     reliability, trial_report = _reliability()
     handoffs, delegation, sig, fuzz = _handoffs()
     calibration, judge_report = _calibration()
+    rubric, rubric_report = _rubric()
+    power, power_report = _power_plan()
     summary = {
         "reliability": reliability,
         "trajectory": trajectory,
@@ -853,6 +929,8 @@ def _suite() -> tuple[dict[str, Any], str]:
         "handoffs": handoffs,
         "otlp": _otlp(),
         "calibration": calibration,
+        "rubric_veto_and_agreement": rubric,
+        "eval_gate_power_planning": power,
     }
     passed = all(row["passed"] for row in summary.values())
     html = render_html_report(
@@ -864,6 +942,8 @@ def _suite() -> tuple[dict[str, Any], str]:
         ood_report=gate,
         reliability_report=trial_report,
         calibration_report=judge_report,
+        rubric_report=rubric_report,
+        power_report=power_report,
         handoff_report=delegation,
         significance=sig,
         fuzz_result=fuzz,
@@ -898,6 +978,8 @@ def benchmark_table(summary: dict[str, Any]) -> str:
     h = summary["handoffs"]
     otlp = summary["otlp"]
     judge = summary["calibration"]
+    rubric = summary["rubric_veto_and_agreement"]
+    power = summary["eval_gate_power_planning"]
     at, hat = ("/".join(f"{v:.3f}" for v in rel[key]) for key in ("pass_at_k", "pass_hat_k"))
     return "\n".join(
         [
@@ -952,6 +1034,14 @@ def benchmark_table(summary: dict[str, Any]) -> str:
                 f"| LLM-Judge calibration, Krippendorff alpha & A/B position-bias gate | "
                 f"kappa {judge['kappa']:.4f}, alpha {judge['alpha']:.4f}, ECE {judge['ece']:.4f}, "
                 f"position bias rejected {judge['bias_rejected']}, {judge['cyclic_triads']} cycle detected |"
+            ),
+            (
+                f"| Rubric veto and agreement | score {rubric['vetoed_score']:.2f} vetoed, "
+                f"{rubric['pair_count']} judge pairs, {rubric['concordance']:.1%} concordance |"
+            ),
+            (
+                f"| Eval gate power planning | {power['independent_n']} independent samples per arm, "
+                f"{power['paired_n']} matched pairs, pilot underpowered {power['pilot_underpowered']} |"
             ),
         ]
     )
