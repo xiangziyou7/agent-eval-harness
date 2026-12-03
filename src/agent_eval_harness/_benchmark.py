@@ -26,6 +26,12 @@ from .budget_guard import (
     RepairTool,
     VerifierScore,
 )
+from .calibration import (
+    CalibrationAuditReport,
+    CalibrationInput,
+    PairwiseJudgment,
+    evaluate_calibration,
+)
 from .diff import TrajectoryDiffReport, diff_trajectories
 from .handoff import AgentSpan, HandoffAuditReport, HandoffVerifier
 from .html_report import render_html_report
@@ -750,7 +756,7 @@ def _otlp() -> dict[str, Any]:
         and healthy.passed
         and healthy.total_runs == 6
         and observed_scores == scores
-        and len(checksums) == 8
+        and len(checksums) == 9
         and same
         and verified,
         "spans": len(spans),
@@ -766,6 +772,68 @@ def _otlp() -> dict[str, Any]:
     }
 
 
+def _calibration() -> tuple[dict[str, Any], CalibrationAuditReport]:
+    # The longer candidate wins every comparison in both presentation orders.
+    pairs = [("A", 30, "B", 20), ("B", 20, "C", 10), ("A", 30, "C", 10)]
+    forward = tuple(
+        PairwiseJudgment(left=a, right=b, left_length=x, right_length=y, winner="left")
+        for a, x, b, y in pairs
+    )
+    swapped = tuple(
+        PairwiseJudgment(left=b, right=a, left_length=y, right_length=x, winner="right")
+        for a, x, b, y in pairs
+    )
+    data = CalibrationInput(
+        rater_a=(0, 0, 1, 1, 1, 0),
+        rater_b=(0, 0, 1, 1, 0, 0),
+        rating_matrix=((2, 1), (0, 3)),
+        reliability_data=((0, 1, 1), (0, 1, None), (1, None, 1)),
+        confidences=(0.2,) * 4 + (0.8,) * 4,
+        outcomes=(1, 0, 0, 0, 0, 1, 1, 1),
+        forward_judgments=forward,
+        swapped_judgments=swapped,
+    )
+    report = evaluate_calibration(data)
+    biased = evaluate_calibration(
+        data.model_copy(
+            update={
+                "swapped_judgments": tuple(
+                    row.model_copy(update={"winner": "left"}) for row in swapped
+                )
+            }
+        )
+    )
+    cyclic = evaluate_calibration(
+        data.model_copy(
+            update={
+                "forward_judgments": (
+                    *forward[:2],
+                    forward[2].model_copy(update={"winner": "right"}),
+                ),
+                "swapped_judgments": (
+                    *swapped[:2],
+                    swapped[2].model_copy(update={"winner": "left"}),
+                ),
+            }
+        )
+    )
+    return {
+        "passed": report.passed
+        and isclose(report.cohens_kappa, 2 / 3)
+        and report.fleiss_kappa == 0.25
+        and report.krippendorffs_alpha == 0.4
+        and report.calibration.ece == 0.05
+        and report.pairwise.transitivity_violation_rate == 0
+        and cyclic.pairwise.transitivity_violation_rate == 1
+        and biased.failure_reasons == ("max_position_bias",),
+        "kappa": report.cohens_kappa,
+        "alpha": report.krippendorffs_alpha,
+        "ece": report.calibration.ece,
+        "bias_rejected": not biased.passed,
+        "cyclic_triads": cyclic.pairwise.cyclic_triads,
+    }, report
+
+
 def _suite() -> tuple[dict[str, Any], str]:
     trajectory, audits = _trajectory()
     mcp, contracts = _mcp()
@@ -774,6 +842,7 @@ def _suite() -> tuple[dict[str, Any], str]:
     adapters, converted, diffs = _adapters()
     reliability, trial_report = _reliability()
     handoffs, delegation, sig, fuzz = _handoffs()
+    calibration, judge_report = _calibration()
     summary = {
         "reliability": reliability,
         "trajectory": trajectory,
@@ -783,6 +852,7 @@ def _suite() -> tuple[dict[str, Any], str]:
         "adapters": adapters,
         "handoffs": handoffs,
         "otlp": _otlp(),
+        "calibration": calibration,
     }
     passed = all(row["passed"] for row in summary.values())
     html = render_html_report(
@@ -793,6 +863,7 @@ def _suite() -> tuple[dict[str, Any], str]:
         repair_report=repairs,
         ood_report=gate,
         reliability_report=trial_report,
+        calibration_report=judge_report,
         handoff_report=delegation,
         significance=sig,
         fuzz_result=fuzz,
@@ -826,6 +897,7 @@ def benchmark_table(summary: dict[str, Any]) -> str:
     rel = summary["reliability"]
     h = summary["handoffs"]
     otlp = summary["otlp"]
+    judge = summary["calibration"]
     at, hat = ("/".join(f"{v:.3f}" for v in rel[key]) for key in ("pass_at_k", "pass_hat_k"))
     return "\n".join(
         [
@@ -875,6 +947,11 @@ def benchmark_table(summary: dict[str, Any]) -> str:
                 f"{otlp['turns']} turns, {otlp['defects']} defects, {otlp['runs']} runs, "
                 f"drift rejected {otlp['drift_rejected']}, healthy passed {otlp['healthy_passed']}, "
                 f"{otlp['schemas']} schemas, repeat checksum match {otlp['repeat_match']} |"
+            ),
+            (
+                f"| LLM-Judge calibration, Krippendorff alpha & A/B position-bias gate | "
+                f"kappa {judge['kappa']:.4f}, alpha {judge['alpha']:.4f}, ECE {judge['ece']:.4f}, "
+                f"position bias rejected {judge['bias_rejected']}, {judge['cyclic_triads']} cycle detected |"
             ),
         ]
     )

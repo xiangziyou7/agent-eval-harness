@@ -21,6 +21,21 @@ from .budget_guard import (
     RepairTool,
     VerifierScore,
 )
+from .calibration import (
+    CalibrationAuditReport,
+    CalibrationBin,
+    CalibrationGateConfig,
+    CalibrationInput,
+    ConfidenceCalibration,
+    PairwiseBiasReport,
+    PairwiseJudgment,
+    audit_pairwise_bias,
+    cohens_kappa,
+    evaluate_calibration,
+    expected_calibration_error,
+    fleiss_kappa,
+    krippendorffs_alpha,
+)
 from .diff import (
     DivergenceKind,
     StepDivergence,
@@ -116,7 +131,7 @@ from .trajectory import (
     verify_trajectory_integrity,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -125,8 +140,13 @@ __all__ = [
     "BudgetExceededError",
     "BudgetSnapshot",
     "BudgetTracker",
+    "CalibrationAuditReport",
+    "CalibrationBin",
+    "CalibrationGateConfig",
+    "CalibrationInput",
     "CircuitOpenError",
     "CircuitState",
+    "ConfidenceCalibration",
     "ContractReport",
     "ContractViolation",
     "DivergenceKind",
@@ -158,6 +178,8 @@ __all__ = [
     "OODGateReport",
     "OODGateResult",
     "PairedSignificanceReport",
+    "PairwiseBiasReport",
+    "PairwiseJudgment",
     "ParetoMetrics",
     "ParetoSummary",
     "RecordedStep",
@@ -194,15 +216,20 @@ __all__ = [
     "Turn",
     "VerifierScore",
     "__version__",
+    "audit_pairwise_bias",
     "check_group_leakage",
+    "cohens_kappa",
     "compact_trajectory",
     "compute_paired_significance",
     "deterministic_bootstrap_ci",
     "diff_trajectories",
     "diff_trajectory_pairs",
+    "evaluate_calibration",
     "evaluate_ood_gate",
     "evaluate_reliability",
+    "expected_calibration_error",
     "export_artifact_schemas",
+    "fleiss_kappa",
     "from_anthropic_messages",
     "from_inspect_ai_sample",
     "from_langgraph_state",
@@ -211,6 +238,7 @@ __all__ = [
     "from_openai_responses",
     "from_otlp_json",
     "iter_trajectory_jsonl",
+    "krippendorffs_alpha",
     "load_trajectory_jsonl",
     "load_trial_records_jsonl",
     "render_html_report",

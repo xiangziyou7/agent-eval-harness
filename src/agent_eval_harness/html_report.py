@@ -7,6 +7,7 @@ from typing import Any
 
 from ._core import canonical, sha256
 from .budget_guard import RepairGateReport
+from .calibration import CalibrationAuditReport
 from .diff import TrajectoryDiffReport
 from .handoff import HandoffAuditReport
 from .mcp_fuzzer import FuzzSuiteResult
@@ -184,6 +185,31 @@ def _significance_panel(report: PairedSignificanceReport) -> str:
     )
 
 
+def _calibration_diagram(report: CalibrationAuditReport) -> str:
+    metrics = report.calibration
+    points = []
+    for b in metrics.bins:
+        if b.count and b.mean_confidence is not None and b.accuracy is not None:
+            points.append(
+                f'<rect x="{56 + 300 * b.mean_confidence:.3f}" y="{186 - 160 * b.accuracy:.3f}" width="8" height="8">'
+                f"<title>{b.count} observations, mean confidence {b.mean_confidence:.4f}, "
+                f"accuracy {b.accuracy:.4f}</title></rect>"
+            )
+    return (
+        "<section><h2>Calibration reliability diagram</h2>"
+        '<svg viewBox="0 0 390 235" role="img" aria-label="Observed accuracy by mean confidence">'
+        '<path d="M60 30V190H360" fill="none" stroke="currentColor"/>'
+        '<path d="M60 190L360 30" stroke="#737373" stroke-dasharray="4 4"/>'
+        '<text x="45" y="195">0</text><text x="45" y="35">1</text>'
+        '<text x="57" y="207">0</text><text x="357" y="207">1</text>'
+        '<text x="210" y="226" text-anchor="middle">Mean confidence</text>'
+        '<text transform="translate(24 110) rotate(-90)" text-anchor="middle">Observed accuracy</text>'
+        + "".join(points)
+        + "</svg>"
+        + f"<p>ECE {metrics.ece:.4f} / MCE {metrics.mce:.4f} / Brier {metrics.brier_score:.4f}</p></section>"
+    )
+
+
 def _trend_chart(scores: Sequence[float]) -> str:
     low, high = min(scores), max(scores)
     points = []
@@ -214,6 +240,7 @@ def render_html_report(
     repair_report: RepairGateReport[Any] | None = None,
     ood_report: OODGateReport | None = None,
     reliability_report: ReliabilityReport | None = None,
+    calibration_report: CalibrationAuditReport | None = None,
     handoff_report: HandoffAuditReport | None = None,
     significance: PairedSignificanceReport | None = None,
     fuzz_result: FuzzSuiteResult | None = None,
@@ -226,6 +253,10 @@ def render_html_report(
 ) -> str:
     """Fingerprint the title and displayed evidence, including optional before/after char totals."""
     checks: list[tuple[str, bool, Any]] = []
+    if calibration_report is not None:
+        checks.append(
+            ("Judge calibration", calibration_report.passed, calibration_report.model_dump())
+        )
     for t in trajectory_reports:
         checks.append((f"Trajectory violations / {t.trajectory_id}", t.passed, t.model_dump()))
     if mcp_report is not None:
@@ -312,6 +343,8 @@ def render_html_report(
             sections.append(_pareto_panel(ood_report))
     if reliability_report is not None:
         sections.append(_reliability_curve(reliability_report))
+    if calibration_report is not None:
+        sections.append(_calibration_diagram(calibration_report))
     if handoff_report:
         sections.append(
             _bars(

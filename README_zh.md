@@ -95,6 +95,32 @@ assert report.passed and report.final_output == "INDEX"
 
 向回放器传入 `ExecutionBudget` 或 `BudgetTracker` 可限制调用次数。调用方负责向跟踪器提供 token 用量和费用，耗时限额在准入时检查。熔断器按实例统计调用。`with breaker.probe()` 会记录成功、异常和取消。修复流程通过 `MonotonicRepairGate.run` 接收确定性的 `RepairTool` 和校验函数。工具处理状态副本，报告记录保留量检查、评分排序结果和最终提交的状态。
 
+## v1.1.0 评审模型校准
+
+将下例保存为 `judge.json`。同一对候选输出分别以正序和逆序展示。两次记录使用相同的候选 ID 和长度单位，`winner` 表示获胜输出在本次展示中的位置。
+
+```json
+{
+  "rater_a": [0, 1], "rater_b": [0, 1],
+  "rating_matrix": [[2, 0], [0, 2]],
+  "reliability_data": [[0, 1], [0, 1], [null, 1]],
+  "confidences": [0.1, 0.9], "outcomes": [0, 1],
+  "forward_judgments": [
+    {"left": "short", "right": "long", "left_length": 12, "right_length": 35, "winner": "right"}
+  ],
+  "swapped_judgments": [
+    {"left": "long", "right": "short", "left_length": 35, "right_length": 12, "winner": "left"}
+  ]
+}
+```
+
+```sh
+aeh calibrate-judge --input judge.json --min-kappa 0.6 --max-position-bias 0.15 --max-ece 0.1 --json --out calibration.json
+aeh report --calibration calibration.json --out calibration.html
+```
+
+门禁检查 Cohen κ、位置偏差率和预期校准误差（ECE），等于阈值时通过。退出码 0 表示通过，1 表示门禁失败，2 表示输入无效。JSON 报告包含每箱样本数、准确率、平均置信度、最大校准误差和 Brier 分数。可选的 `rating_matrix` 按样本和类别统计票数，用于 Fleiss κ。`reliability_data` 每行代表一名评分者，每列代表一个样本，以 `null` 表示缺失。通过 `level` 选择 nominal、ordinal 或 interval 计算 Krippendorff α。
+
 ## v1.0.0 链路导入、运行趋势和产物契约
 
 ```sh
@@ -103,7 +129,7 @@ aeh trend runs.jsonl --window 5 --max-score-drop 0.02 --json
 aeh export-schemas --out-dir contracts
 ```
 
-导入 OTLP JSON 的资源和作用域批次，可同时检查智能体交接与工具调用。每次评估结束后，用 `EvalRunRegistry(path).append(snapshot)` 追加一个 `EvalRunSnapshot`。趋势门禁将最新得分、成本和延迟与前序运行对照。Python 接口还支持切片得分下限。导出目录包含八种产物的 Schema 和 SHA-256 索引。场景 8 验证链路导入、漂移告警、恢复通过和重复导出。运行时仅依赖 `pydantic>=2.7,<3`。[系统架构与统计方法](docs/ARCHITECTURE.md)
+导入 OTLP JSON 的资源和作用域批次，可同时检查智能体交接与工具调用。每次评估结束后，用 `EvalRunRegistry(path).append(snapshot)` 追加一个 `EvalRunSnapshot`。趋势门禁将最新得分、成本和延迟与前序运行对照。Python 接口还支持切片得分下限。导出目录包含九种产物的 Schema 和 SHA-256 索引。场景 8 验证链路导入、漂移告警、恢复通过和重复导出。运行时仅依赖 `pydantic>=2.7,<3`。[系统架构与统计方法](docs/ARCHITECTURE.md)
 
 ## v0.4.0 多智能体交接、配对显著性与工具合约测试
 
@@ -140,7 +166,7 @@ steps:
       python-version: '3.11'
 ```
 
-Action 还接受 `audit`、`ood-gate`、`reliability`、`handoffs`、`fuzz-mcp`、`trend` 及 `import-otlp`。参数使用 JSON 字符串数组。`audit` 和 `ood-gate` 分别是现有 CLI 命令 `verify-trajectory` 和 `gate` 的别名。
+Action 还接受 `audit`、`ood-gate`、`reliability`、`calibrate-judge`、`handoffs`、`fuzz-mcp`、`trend` 及 `import-otlp`。参数使用 JSON 字符串数组。`audit` 和 `ood-gate` 分别是现有 CLI 命令 `verify-trajectory` 和 `gate` 的别名。
 
 ## v0.3.0 多次试验与资源预算
 
@@ -193,7 +219,8 @@ MCP 校验器解析内部 JSON Pointer，检查各分支的悬空与循环引用
 | Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 | Reliability, schema composition and streaming | k=1/3/5 pass@k 0.533/0.667/0.667, pass^k 0.533/0.367/0.333, 1 flaky task, drop rejected True, 4/4 schema traps caught, 0 false positives, 500 traces, 500 plugin calls, 0 findings, budget rejected True |
 | Multi-agent handoffs, permutation significance and MCP fuzzing | 3 spans, depth 1, 2/2 defects caught, 256 exact permutations, two-sided p 0.0078125, MDE 0.06618, 2 valid and 6 invalid cases, 0 mismatches |
-| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 8 schemas, repeat checksum match True |
+| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 9 schemas, repeat checksum match True |
+| LLM-Judge calibration, Krippendorff alpha & A/B position-bias gate | kappa 0.6667, alpha 0.4000, ECE 0.0500, position bias rejected True, 1 cycle detected |
 
 表格直接取自基准输出。轨迹场景统计消息正文、规范化参数和工具结果的字符数，保留比例的分母为压缩前字符数。OOD 负对照分别引入跨集合组别泄漏和仅发生在对抗切片的退化。置信区间按样本配对差值进行百分位自助法估计。这些数值对应仓库内的合成场景。
 

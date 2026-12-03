@@ -95,6 +95,32 @@ A tape stores canonical arguments, their SHA-256 and recorded text outcomes in s
 
 Pass an `ExecutionBudget` or a `BudgetTracker` to replay to limit attempts. Token and cost limits use caller-supplied usage in the tracker. Wall-time checks run at admission. A circuit breaker tracks the calls routed through that instance. `with breaker.probe()` accounts for success, exceptions and cancellation. For repairs, supply deterministic `RepairTool` functions and a verifier to `MonotonicRepairGate.run`. Tools receive isolated state copies. The report records retention failures, rank comparisons and the final committed state.
 
+## v1.1.0 judge calibration
+
+Save this example as `judge.json`. Each matched pair presents the same two candidate outputs in reverse order. Lengths use a common unit across the audit, and the winner names the displayed side.
+
+```json
+{
+  "rater_a": [0, 1], "rater_b": [0, 1],
+  "rating_matrix": [[2, 0], [0, 2]],
+  "reliability_data": [[0, 1], [0, 1], [null, 1]],
+  "confidences": [0.1, 0.9], "outcomes": [0, 1],
+  "forward_judgments": [
+    {"left": "short", "right": "long", "left_length": 12, "right_length": 35, "winner": "right"}
+  ],
+  "swapped_judgments": [
+    {"left": "long", "right": "short", "left_length": 35, "right_length": 12, "winner": "left"}
+  ]
+}
+```
+
+```sh
+aeh calibrate-judge --input judge.json --min-kappa 0.6 --max-position-bias 0.15 --max-ece 0.1 --json --out calibration.json
+aeh report --calibration calibration.json --out calibration.html
+```
+
+The gate checks Cohen's kappa, position bias and expected calibration error (ECE). Equality at any threshold passes. Exit codes are 0 for pass, 1 for a failed gate and 2 for invalid input. The saved audit includes bin counts, accuracy, mean confidence, maximum calibration error and the Brier score. The optional `rating_matrix` holds item-by-category vote counts for Fleiss' kappa. Optional `reliability_data` holds rater-by-item scores for Krippendorff's alpha. Use `null` for missing ratings and `level` for nominal, ordinal or interval distance.
+
 ## v1.0.0 trace import, run history and artifact contracts
 
 ```sh
@@ -103,7 +129,7 @@ aeh trend runs.jsonl --window 5 --max-score-drop 0.02 --json
 aeh export-schemas --out-dir contracts
 ```
 
-Import a resource/scope OTLP JSON export to check agent delegation and tool exchanges together. Append an `EvalRunSnapshot` for each completed evaluation with `EvalRunRegistry(path).append(snapshot)`. The trend gate compares the latest score, cost and latency with preceding runs. Its Python API also accepts a per-slice floor. The schema bundle includes eight report and snapshot contracts plus a SHA-256 index. Scenario 8 exercises the import, drift and recovery checks, and repeatable export. The runtime requires only `pydantic>=2.7,<3`. [Architecture and statistical methods](docs/ARCHITECTURE.md)
+Import a resource/scope OTLP JSON export to check agent delegation and tool exchanges together. Append an `EvalRunSnapshot` for each completed evaluation with `EvalRunRegistry(path).append(snapshot)`. The trend gate compares the latest score, cost and latency with preceding runs. Its Python API also accepts a per-slice floor. The schema bundle includes nine report and snapshot contracts plus a SHA-256 index. Scenario 8 exercises the import, drift and recovery checks, and repeatable export. The runtime requires only `pydantic>=2.7,<3`. [Architecture and statistical methods](docs/ARCHITECTURE.md)
 
 ## v0.4.0 handoffs, paired significance and tool fuzzing
 
@@ -140,7 +166,7 @@ steps:
       python-version: '3.11'
 ```
 
-The action also accepts `audit`, `ood-gate`, `reliability`, `handoffs`, `fuzz-mcp`, `trend` and `import-otlp`. Supply arguments as a JSON array of strings. `audit` and `ood-gate` are CLI aliases for `verify-trajectory` and `gate`.
+The action also accepts `audit`, `ood-gate`, `reliability`, `calibrate-judge`, `handoffs`, `fuzz-mcp`, `trend` and `import-otlp`. Supply arguments as a JSON array of strings. `audit` and `ood-gate` are CLI aliases for `verify-trajectory` and `gate`.
 
 ## Repeated trials and resource budgets in v0.3.0
 
@@ -193,7 +219,8 @@ MCP verification resolves internal JSON Pointers and checks every schema branch 
 | Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 | Reliability, schema composition and streaming | k=1/3/5 pass@k 0.533/0.667/0.667, pass^k 0.533/0.367/0.333, 1 flaky task, drop rejected True, 4/4 schema traps caught, 0 false positives, 500 traces, 500 plugin calls, 0 findings, budget rejected True |
 | Multi-agent handoffs, permutation significance and MCP fuzzing | 3 spans, depth 1, 2/2 defects caught, 256 exact permutations, two-sided p 0.0078125, MDE 0.06618, 2 valid and 6 invalid cases, 0 mismatches |
-| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 8 schemas, repeat checksum match True |
+| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 9 schemas, repeat checksum match True |
+| LLM-Judge calibration, Krippendorff alpha & A/B position-bias gate | kappa 0.6667, alpha 0.4000, ECE 0.0500, position bias rejected True, 1 cycle detected |
 
 These measurements describe the bundled synthetic fixtures. The trajectory ratio counts message content, canonical argument text and result content. It excludes serialization overhead. The OOD negative controls separately introduce a shared group and a regression confined to the adversarial slice. The reported confidence interval uses sample-level percentile bootstrap resampling.
 

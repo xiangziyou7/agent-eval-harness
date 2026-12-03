@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ._core import Model, canonical, sha256, write_text
+from .calibration import CalibrationAuditReport
 from .handoff import HandoffAuditReport
 from .mcp_fuzzer import FuzzSuiteResult
 from .mcp_verifier import MCPAuditReport
@@ -15,6 +16,7 @@ from .trajectory import TrajectoryAuditReport
 
 SCHEMA_VERSION = "1.0.0"
 _MODELS: dict[str, type[Model]] = {
+    "CalibrationAuditReport": CalibrationAuditReport,
     "EvalRunSnapshot": EvalRunSnapshot,
     "FuzzSuiteResult": FuzzSuiteResult,
     "HandoffAuditReport": HandoffAuditReport,

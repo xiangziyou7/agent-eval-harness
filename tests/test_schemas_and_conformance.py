@@ -7,12 +7,13 @@ import pytest
 from jsonschema import Draft202012Validator
 
 import agent_eval_harness as aeh
-from agent_eval_harness._benchmark import _otlp_payload
+from agent_eval_harness._benchmark import _calibration, _otlp_payload
 from agent_eval_harness._core import canonical
 from agent_eval_harness.cli import _parser, main
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = {
+    "CalibrationAuditReport",
     "TrajectoryAuditReport",
     "MCPAuditReport",
     "OODGateResult",
@@ -48,6 +49,7 @@ def artifacts(tmp_path):
     ledger = aeh.EvalRunRegistry(tmp_path / "ledger")
     run = ledger.append(run_snapshot())
     return {
+        "CalibrationAuditReport": _calibration()[1],
         "TrajectoryAuditReport": aeh.verify_trajectory_integrity(turns),
         "MCPAuditReport": aeh.verify_tool_specs([specs]),
         "OODGateResult": aeh.evaluate_ood_gate([record], baseline=[record]),
@@ -96,6 +98,9 @@ def test_bundle_checksums_and_canonical_files(tmp_path):
 # Each row specifies literal arguments, process status and an observable output token.
 # File-producing commands have success and input/output errors. Only gates return 1.
 CASES = [
+    ("calibrate-judge --input judge --json", 0, '"passed":true'),
+    ("calibrate-judge --input judge --max-ece 0", 1, "max_ece"),
+    ("calibrate-judge --input broken", 2, "aeh:"),
     ("audit trace --json", 0, '"passed":true'),
     ("audit stray --json", 1, "ORPHAN_TOOL_RESULT"),
     ("audit absent", 2, "aeh:"),
@@ -150,6 +155,18 @@ def test_golden_cli(args, code, token, tmp_path, monkeypatch, capsys):
     rows = {"sample_id": "s", "group_id": "g", "slice_name": "test", "passed": True, "score": 1}
     trial = {"task_id": "s", "trial_index": 0, "slice_name": "test", "passed": False}
     fixtures = {
+        "judge": {
+            "rater_a": [0, 1],
+            "rater_b": [0, 1],
+            "confidences": [0.1, 0.9],
+            "outcomes": [0, 1],
+            "forward_judgments": [
+                {"left": "a", "right": "b", "left_length": 3, "right_length": 2, "winner": "left"}
+            ],
+            "swapped_judgments": [
+                {"left": "b", "right": "a", "left_length": 2, "right_length": 3, "winner": "right"}
+            ],
+        },
         "trace": trace,
         "stray": {"messages": [{"role": "tool", "tool_call_id": "orphan"}]},
         "changed": {"messages": [{"role": "assistant", "content": "new"}]},
@@ -211,5 +228,5 @@ def test_injected_fuzz_checker_disagreement(tmp_path, monkeypatch):
 @pytest.mark.parametrize("name", ["README.md", "README_zh.md", "docs/ARCHITECTURE.md"])
 def test_release_documentation(name):
     doc = (ROOT / name).read_text(encoding="utf-8")
-    assert "v1.0.0" in doc and "OTLP" in doc and "SHA-256" in doc
+    assert "v1.1.0" in doc and "OTLP" in doc and "SHA-256" in doc
     assert not re.search(r"[\U0001F000-\U0001FAFF\u2600-\u27bf\ufe0f\u20e3]", doc)

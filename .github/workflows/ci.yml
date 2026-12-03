@@ -4,9 +4,11 @@ permissions:
   contents: read
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
@@ -17,5 +19,12 @@ jobs:
       - run: python -m pytest -p no:cacheprovider -v tests
       - run: python -m ruff check --no-cache src tests benchmarks
       - run: python -m mypy --strict src
-      - run: python benchmarks/run_suite.py --check
-      - run: aeh benchmark --check
+      - run: python benchmarks/run_suite.py --check --out-dir benchmark-results/runner
+      - run: aeh benchmark --check --out-dir benchmark-results/cli
+      - name: Compare benchmark entry points
+        shell: python {0}
+        run: |
+          from pathlib import Path
+          root = Path("benchmark-results")
+          for name in ("summary.json", "summary.md"):
+              assert (root / "runner" / name).read_bytes() == (root / "cli" / name).read_bytes(), name

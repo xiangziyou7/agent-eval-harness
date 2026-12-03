@@ -11,6 +11,12 @@ from pydantic import TypeAdapter, ValidationError
 
 from ._benchmark import benchmark, render_benchmark_report
 from ._core import canonical, jsonl, write_text
+from .calibration import (
+    CalibrationAuditReport,
+    CalibrationGateConfig,
+    CalibrationInput,
+    evaluate_calibration,
+)
 from .diff import TrajectoryDiffReport, diff_trajectory_pairs
 from .handoff import AgentSpan, HandoffTreeBudget, HandoffVerifier
 from .html_report import render_html_report
@@ -86,6 +92,13 @@ def _parser() -> argparse.ArgumentParser:
     reliability.add_argument("--min-pass-hat-k", action="append", default=[], metavar="K=RATE")
     reliability.add_argument("--max-flaky-rate", type=float)
     reliability.add_argument("--max-pass-hat-drop", type=float)
+    calibration = subs.add_parser("calibrate-judge", help="audit judge agreement and calibration")
+    calibration.add_argument("--input", type=Path, required=True)
+    calibration.add_argument("--out", type=Path)
+    defaults = CalibrationGateConfig()
+    calibration.add_argument("--min-kappa", type=float, default=defaults.min_kappa)
+    calibration.add_argument("--max-position-bias", type=float, default=defaults.max_position_bias)
+    calibration.add_argument("--max-ece", type=float, default=defaults.max_ece)
     bench = subs.add_parser("benchmark", help="run the offline reference suite")
     bench.add_argument("--out-dir", type=Path, default=Path("benchmark-results"))
     bench.add_argument("--check", action="store_true")
@@ -101,6 +114,7 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument("--mcp-tools", type=Path)
     report.add_argument("--invocations", type=Path)
     report.add_argument("--reliability", type=Path, help="trial JSONL or reliability report JSON")
+    report.add_argument("--calibration", type=Path, help="saved calibration audit JSON")
     report.add_argument("--from-benchmark", action="store_true")
     otlp = subs.add_parser("import-otlp", help="convert an OTLP trace export")
     otlp.add_argument("otlp_json", type=Path)
@@ -113,7 +127,7 @@ def _parser() -> argparse.ArgumentParser:
     trend.add_argument("--max-score-drop", type=float, default=0.02)
     schemas = subs.add_parser("export-schemas", help="write artifact schemas and checksum index")
     schemas.add_argument("--out-dir", type=Path, required=True)
-    for cmd in (verify, mcp, gate, diff, reliability, handoffs, fuzz, otlp, trend):
+    for cmd in (verify, mcp, gate, diff, reliability, handoffs, fuzz, otlp, trend, calibration):
         cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     return parser
 
@@ -207,6 +221,7 @@ def _write_report(args: argparse.Namespace) -> None:
                 args.mcp_tools,
                 args.invocations,
                 args.reliability,
+                args.calibration,
             )
         ):
             raise ValueError("--from-benchmark uses the bundled fixtures exclusively")
@@ -216,7 +231,9 @@ def _write_report(args: argparse.Namespace) -> None:
             raise ValueError("--baseline and --candidate must be supplied together")
         if args.invocations and not args.mcp_tools:
             raise ValueError("--invocations requires --mcp-tools")
-        if not any((args.trajectory, args.baseline, args.mcp_tools, args.reliability)):
+        if not any(
+            (args.trajectory, args.baseline, args.mcp_tools, args.reliability, args.calibration)
+        ):
             raise ValueError("supply an audit input or --from-benchmark")
         audits = []
         if args.trajectory:
@@ -227,6 +244,11 @@ def _write_report(args: argparse.Namespace) -> None:
                 raise ValueError("trajectory file contains no records")
         html = render_html_report(
             trajectory_reports=audits,
+            calibration_report=CalibrationAuditReport.model_validate_json(
+                args.calibration.read_bytes()
+            )
+            if args.calibration
+            else None,
             reliability_report=_read_reliability(args.reliability) if args.reliability else None,
             diff_reports=_diff_files(args.baseline, args.candidate) if args.baseline else (),
             mcp_report=_contracts(args.mcp_tools, args.invocations) if args.mcp_tools else None,
@@ -349,6 +371,28 @@ def _run(args: argparse.Namespace) -> int:
             + ", ".join(f"{v.code}@{v.turn_index}" for v in r.violations)
             for r in reports
         )
+    elif args.command == "calibrate-judge":
+        calibration = evaluate_calibration(
+            CalibrationInput.model_validate_json(args.input.read_text(encoding="utf-8-sig")),
+            CalibrationGateConfig(
+                min_kappa=args.min_kappa,
+                max_ece=args.max_ece,
+                max_position_bias=args.max_position_bias,
+            ),
+        )
+        passed, data = calibration.passed, calibration.model_dump()
+        human = "\n".join(
+            [
+                f"Judge calibration {'PASS' if passed else 'FAIL'}",
+                (
+                    f"Cohen's kappa {calibration.cohens_kappa:.4f} / ECE {calibration.calibration.ece:.4f}"
+                    f" / position bias {calibration.pairwise.position_bias_rate:.4f}"
+                ),
+                *calibration.failure_reasons,
+            ]
+        )
+        if args.out:
+            write_text(args.out, canonical(data) + "\n")
     elif args.command == "reliability":
         floors = {}
         for threshold in args.min_pass_hat_k:
