@@ -1,6 +1,7 @@
 """Normalize provider transcripts, audit call lifetimes and compact whole exchanges."""
 
 import json
+import re
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -125,29 +126,125 @@ def from_anthropic_messages(
     return Trajectory(trajectory_id=trajectory_id, turns=tuple(turns))
 
 
-def load_trajectory_jsonl(path: Path) -> list[Trajectory]:
+def _detect_format(row: dict[str, Any]) -> str:
+    for key, fmt in (
+        ("turns", "native"),
+        ("items", "openai_responses"),
+        ("output", "openai_responses"),
+        ("input", "openai_responses"),
+        ("frames", "mcp_jsonrpc"),
+        ("sample", "inspect_ai"),
+        ("state", "langgraph"),
+        ("channel_values", "langgraph"),
+    ):
+        if key in row and (key not in {"input", "output"} or "messages" not in row):
+            return fmt
+    messages = row["messages"]
+    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
+        raise ValueError("messages must be a list of objects")
+    if any(
+        m.get("type") in {"human", "ai", "tool", "system"}
+        or m.get("role") in {"human", "ai"}
+        or (m.get("role") == "tool" and ("artifact" in m or "status" in m))
+        for m in messages
+    ):
+        return "langgraph"
+    if any(
+        m.get("type") in {"message", "reasoning", "function_call", "function_call_output"}
+        or (
+            isinstance(m.get("content"), list)
+            and any(
+                isinstance(b, dict) and b.get("type") in {"input_text", "output_text"}
+                for b in m["content"]
+            )
+        )
+        for m in messages
+    ):
+        return "openai_responses"
+    calls = [c for m in messages for c in (m.get("tool_calls") or ()) if isinstance(c, dict)]
+    if any("args" in c and "name" in c for c in calls):
+        return "langgraph"
+    if any(isinstance(c.get("function"), str) for c in calls) or (
+        not any(isinstance(c.get("function"), dict) for c in calls)
+        and (
+            "scores" in row
+            or ("epoch" in row and "id" in row)
+            or any(m.get("role") == "tool" and "error" in m for m in messages)
+        )
+    ):
+        return "inspect_ai"
+    kinds = {"tool_use", "tool_result", "thinking", "redacted_thinking", "text"}
+    anthropic = any(
+        isinstance(m.get("content"), list)
+        and any(isinstance(b, dict) and b.get("type") in kinds for b in m["content"])
+        for m in messages
+    )
+    openai = any("tool_calls" in m or m["role"] == "tool" for m in messages)
+    return "anthropic" if anthropic and not openai else "openai"
+
+
+def load_trajectory_jsonl(path: Path, *, format: str | None = None) -> list[Trajectory]:
+    from .adapters import (
+        from_inspect_ai_sample,
+        from_langgraph_state,
+        from_mcp_jsonrpc_log,
+        from_openai_responses,
+    )
+
+    formats = {
+        "native",
+        "openai",
+        "anthropic",
+        "openai_responses",
+        "inspect_ai",
+        "langgraph",
+        "mcp_jsonrpc",
+    }
+    if format is not None and format not in formats:
+        raise ValueError(f"unknown trajectory format {format!r}")
     out = []
     for number, row in jsonl(path):
         try:
-            fmt = row.pop("format", None)
-            if fmt == "native" or (fmt is None and "turns" in row):
+            declared = row.pop("format", None)
+            fmt = format or declared or _detect_format(row)
+            identifier = row.get("trajectory_id", f"line-{number}")
+            if fmt == "native":
                 out.append(Trajectory.model_validate_json(canonical(row)))
+                continue
+            if fmt == "openai_responses":
+                if "input" in row or "output" in row:
+                    inputs = row.get("input", [])
+                    if isinstance(inputs, str):
+                        inputs = [{"role": "user", "content": inputs}]
+                    outputs = row.get("output", [])
+                    if not isinstance(inputs, list) or not isinstance(outputs, list):
+                        raise ValueError("expected Responses input and output arrays")
+                    items = [*inputs, *outputs]
+                else:
+                    items = row["items"] if "items" in row else row["messages"]
+                out.append(from_openai_responses(identifier, items))
+                continue
+            if fmt == "inspect_ai":
+                sample = row.get("sample", row)
+                out.append(
+                    from_inspect_ai_sample(
+                        sample,
+                        trajectory_id=row.get("trajectory_id") if "id" in sample else identifier,
+                    )
+                )
+                continue
+            if fmt == "langgraph":
+                out.append(from_langgraph_state(identifier, row.get("state", row)))
+                continue
+            if fmt == "mcp_jsonrpc":
+                out.append(from_mcp_jsonrpc_log(identifier, row["frames"]))
                 continue
             messages = row["messages"]
             if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
                 raise ValueError("messages must be a list of objects")
-            if fmt is None:
-                kinds = {"tool_use", "tool_result", "thinking", "redacted_thinking", "text"}
-                anthropic = any(
-                    isinstance(m.get("content"), list)
-                    and any(isinstance(b, dict) and b.get("type") in kinds for b in m["content"])
-                    for m in messages
-                )
-                openai = any("tool_calls" in m or m["role"] == "tool" for m in messages)
-                fmt = "anthropic" if anthropic and not openai else "openai"
             loaders = {"openai": from_openai_messages, "anthropic": from_anthropic_messages}
             loader = loaders[fmt]
-            out.append(loader(row.get("trajectory_id", f"line-{number}"), messages))
+            out.append(loader(identifier, messages))
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise ValueError(f"{path.name} line {number}: invalid trajectory ({exc})") from exc
     return out
@@ -227,7 +324,7 @@ def verify_trajectory_integrity(
 
 def _truncate(result: ToolResult, limit: int) -> ToolResult:
     size = len(result.content)
-    if size <= limit:
+    if size <= limit or re.fullmatch(r"\.\.\.\[truncated [0-9]+ chars\]", result.content):
         return result
     keep = limit
     while True:

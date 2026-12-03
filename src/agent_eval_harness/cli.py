@@ -9,8 +9,10 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from ._benchmark import benchmark
+from ._benchmark import benchmark, render_benchmark_report
 from ._core import canonical, jsonl, write_text
+from .diff import TrajectoryDiffReport, diff_trajectory_pairs
+from .html_report import render_html_report
 from .mcp_verifier import (
     ContractReport,
     ContractViolation,
@@ -47,7 +49,19 @@ def _parser() -> argparse.ArgumentParser:
     bench = subs.add_parser("benchmark", help="run the offline reference suite")
     bench.add_argument("--out-dir", type=Path, default=Path("benchmark-results"))
     bench.add_argument("--check", action="store_true")
-    for cmd in (verify, mcp, gate):
+    diff = subs.add_parser("diff", help="compare tool decisions and final outputs by trajectory ID")
+    diff.add_argument("baseline", type=Path)
+    diff.add_argument("candidate", type=Path)
+    diff.add_argument("--fail-on-drift", action="store_true")
+    report = subs.add_parser("report", help="write a standalone HTML audit")
+    report.add_argument("--out", type=Path, required=True)
+    report.add_argument("--trajectory", type=Path)
+    report.add_argument("--baseline", type=Path)
+    report.add_argument("--candidate", type=Path)
+    report.add_argument("--mcp-tools", type=Path)
+    report.add_argument("--invocations", type=Path)
+    report.add_argument("--from-benchmark", action="store_true")
+    for cmd in (verify, mcp, gate, diff):
         cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     return parser
 
@@ -103,9 +117,62 @@ def _records(path: Path) -> list[EvalRecord]:
     return [EvalRecord.model_validate(row) for _, row in jsonl(path)]
 
 
+def _diff_files(baseline: Path, candidate: Path) -> tuple[TrajectoryDiffReport, ...]:
+    reports = diff_trajectory_pairs(
+        load_trajectory_jsonl(baseline), load_trajectory_jsonl(candidate)
+    )
+    if not reports:
+        raise ValueError("trajectory files contain no records")
+    return reports
+
+
+def _write_report(args: argparse.Namespace) -> None:
+    if args.from_benchmark:
+        if any((args.trajectory, args.baseline, args.candidate, args.mcp_tools, args.invocations)):
+            raise ValueError("--from-benchmark uses the bundled fixtures exclusively")
+        html = render_benchmark_report()
+    else:
+        if bool(args.baseline) != bool(args.candidate):
+            raise ValueError("--baseline and --candidate must be supplied together")
+        if args.invocations and not args.mcp_tools:
+            raise ValueError("--invocations requires --mcp-tools")
+        if not any((args.trajectory, args.baseline, args.mcp_tools)):
+            raise ValueError("supply an audit input or --from-benchmark")
+        audits = []
+        if args.trajectory:
+            audits = [
+                verify_trajectory_integrity(t) for t in load_trajectory_jsonl(args.trajectory)
+            ]
+            if not audits:
+                raise ValueError("trajectory file contains no records")
+        html = render_html_report(
+            trajectory_reports=audits,
+            diff_reports=_diff_files(args.baseline, args.candidate) if args.baseline else (),
+            mcp_report=_contracts(args.mcp_tools, args.invocations) if args.mcp_tools else None,
+        )
+    write_text(args.out, html)
+
+
 def _run(args: argparse.Namespace) -> int:
     if args.command == "benchmark":
         return benchmark(args.out_dir, args.check)
+    if args.command == "report":
+        _write_report(args)
+        return 0
+    if args.command == "diff":
+        pairs = _diff_files(args.baseline, args.candidate)
+        if args.json:
+            print(canonical([p.model_dump() for p in pairs]))
+        else:
+            for p in pairs:
+                first = p.first_divergence
+                status = (
+                    "identical"
+                    if first is None
+                    else f"{first.kind}@{first.turn_index}: {first.summary}"
+                )
+                print(f"{p.baseline_id} {status} ({len(p.divergences)} divergences)")
+        return int(args.fail_on_drift and any(not p.identical for p in pairs))
     if args.command == "compact":
         trajectories = load_trajectory_jsonl(args.file)
         lines = (

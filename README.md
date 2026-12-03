@@ -10,6 +10,9 @@ Audit an agent transcript, replay a tool failure on demand, and decide whether a
 flowchart LR
     Messages[Provider messages] --> Trace[Trajectory audit]
     Trace --> Compact[Whole-exchange compaction]
+    Trace --> Diff[Paired trajectory diff]
+    Diff --> HTML[Standalone HTML audit]
+    OOD --> HTML
     Tools[Tool schemas and payloads] --> MCP[Contract checks]
     Workflow[Workflow] --> Recorder[Recording proxy]
     Recorder --> Tape[Replay tape]
@@ -52,12 +55,30 @@ aeh compact trace.jsonl --out compact.jsonl --max-turns 8 --max-chars 8000
 aeh verify-mcp tools.json --invocations calls.jsonl --json
 aeh gate --candidate candidate.jsonl --baseline baseline.jsonl --out-md gate.md
 aeh benchmark --out-dir benchmark-results --check
+aeh diff base.jsonl trace.jsonl --json --fail-on-drift
+aeh report --trajectory trace.jsonl --baseline base.jsonl --candidate trace.jsonl --out audit.html
+aeh report --from-benchmark --out benchmark.html
 ```
 
-- **Transcripts.** Each line is a native trajectory or an object with `trajectory_id` and `messages`. Set `format` to `openai`, `anthropic`, or `native` to select a parser explicitly. The audit reports zero-based turn indices. Size warnings use `--max-tool-output-chars`. Compaction preserves leading system turns and the latest complete span, which can exceed the requested budgets. The truncation marker also survives tiny output limits.
+- **Transcripts.** Use one transcript per JSONL line. In v0.2.0, the row’s `format` or the Python loader’s `format=` selects one of the seven formats below. Distinctive payloads are detected automatically. Set the format explicitly for ambiguous role-only histories. The audit reports zero-based turn indices. Size warnings use `--max-tool-output-chars`. Compaction preserves leading system turns and the latest complete span, which can exceed the requested budgets. The truncation marker also survives tiny output limits.
 - **MCP.** Supply a JSON array of native tool declarations or an MCP list-tools object with a `tools` array. Each invocation line contains `tool_name`, `arguments`, and optional `response_text`. The verifier covers primitive types and unions, properties, required keys, additional properties, array items, enums, numeric bounds and typed defaults. Credential detection uses string patterns in keys, values and responses. A passing scan applies only to the covered patterns.
 - **Gate.** Each JSONL row supplies `sample_id`, `group_id`, `slice_name`, numeric `score` and boolean `passed`. Optional `latency_ms` and `tokens` enter the manifest. Baseline and candidate must have unique matching sample/slice keys and stable group identities. Thresholds apply to mean scores. With a baseline, intervals resample paired per-sample score differences within each slice and globally. Without one, slice intervals describe the candidate mean. Use `splits_for_leakage_check` in Python to check group separation.
 - **Exit codes.** A successful check returns `0`, a failed evaluation returns `1`, and invalid input or a file error returns `2`. Verification commands support `--json`.
+
+| Format | Row payload |
+|---|---|
+| `native` | `trajectory_id` and `turns` |
+| `openai`, `anthropic` | `messages` from Chat Completions or Anthropic Messages |
+| `openai_responses` | `items` in execution order, or `input` and `output` item arrays |
+| `inspect_ai` | EvalSample with `id` and `messages`, optionally wrapped in `sample` |
+| `langgraph` | State with `messages` or `channel_values.messages`, optionally wrapped in `state` |
+| `mcp_jsonrpc` | `frames` array containing JSON-RPC requests and responses |
+
+Inspect scores and sample metadata, Responses reasoning summaries and LangGraph artifacts are available in `Trajectory.metadata`. MCP call IDs link concurrent responses to their requests. Missing partners remain visible to the integrity check.
+
+`diff` matches unique trajectory IDs, aligns turns and tool calls in order, and reports the earliest changed decision. Argument digests use canonical JSON. Changed keys refer to the top level of the argument object. A comparison covers tool choices, arguments, error flags, final assistant text and turn counts. Turn indices refer to the candidate for additions and replacements and to the baseline for omissions. Drift returns exit code 1 only with `--fail-on-drift`.
+
+`report` writes a standalone HTML file with expandable evidence, inline charts and a SHA-256 fingerprint. Supply one or more file inputs, or run the bundled benchmark. A successful export returns 0 even when the report includes failed checks. The benchmark deliberately includes defective fixtures.
 
 ## Replay and execution guards
 
@@ -82,6 +103,7 @@ Pass an `ExecutionBudget` or a `BudgetTracker` to replay to limit attempts. Toke
 | MCP | 10 schemas, 12 invocations, 13/13 traps caught (100%), 0 false positives |
 | Replay and repair | 3 steps matched, 2/2 faults recovered, circuit CLOSED, loop blocked True, 1 rolled back, 1 committed |
 | OOD | 60 pairs, 3 slices, 0.9000 to 0.9250, delta +0.0250 (95% CI +0.0222 to +0.0278), 2/2 controls rejected (100%) |
+| Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 
 These measurements describe the bundled synthetic fixtures. The trajectory ratio counts message content, canonical argument text and result content. It excludes serialization overhead. The OOD negative controls separately introduce a shared group and a regression confined to the adversarial slice. The reported confidence interval uses sample-level percentile bootstrap resampling.
 

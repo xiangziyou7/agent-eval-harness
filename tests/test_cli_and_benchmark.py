@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_eval_harness._benchmark import benchmark_table, run_suite
 from agent_eval_harness.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,6 +126,12 @@ def test_benchmark_entry_points_and_readme_metrics(tmp_path, monkeypatch, capsys
     payload = json.dumps(report["scenarios"], sort_keys=True, separators=(",", ":")).encode()
     assert report["suite_sha256"] == hashlib.sha256(payload).hexdigest()
     assert report["passed"] and report["repeat_match"]
-    table = md.split("\n\n")[1]
+    live = run_suite()
+    assert set(live) == {"trajectory", "mcp", "resilience", "ood", "adapters"}
+    assert live == report["scenarios"]
+    table = benchmark_table(live)
+    assert md.split("\n\n")[1] == table
     for name in ("README.md", "README_zh.md"):
-        assert table in (ROOT / name).read_text(encoding="utf-8")
+        doc = (ROOT / name).read_text(encoding="utf-8")
+        start = doc.index("| Scenario | Observed result |")
+        assert doc[start:].split("\n\n", 1)[0] == table

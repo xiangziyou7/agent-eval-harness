@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-eval-harness"
-version = "0.1.0"
+version = "0.2.0"
 description = "Offline integrity, replay and regression checks for agent workflows"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-dependencies = ["pydantic>=2.0"]
+dependencies = ["pydantic>=2,<3"]
 
 [project.scripts]
 aeh = "agent_eval_harness.cli:main"

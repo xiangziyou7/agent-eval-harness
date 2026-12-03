@@ -1,5 +1,11 @@
 """Deterministic agent evaluation and offline replay."""
 
+from .adapters import (
+    from_inspect_ai_sample,
+    from_langgraph_state,
+    from_mcp_jsonrpc_log,
+    from_openai_responses,
+)
 from .budget_guard import (
     BudgetExceededError,
     BudgetSnapshot,
@@ -15,6 +21,14 @@ from .budget_guard import (
     RepairTool,
     VerifierScore,
 )
+from .diff import (
+    DivergenceKind,
+    StepDivergence,
+    TrajectoryDiffReport,
+    diff_trajectories,
+    diff_trajectory_pairs,
+)
+from .html_report import render_html_report
 from .mcp_verifier import (
     ContractReport,
     ContractViolation,
@@ -62,7 +76,7 @@ from .trajectory import (
     verify_trajectory_integrity,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "BootstrapCI",
@@ -73,6 +87,7 @@ __all__ = [
     "CircuitState",
     "ContractReport",
     "ContractViolation",
+    "DivergenceKind",
     "EvalRecord",
     "ExecutionBudget",
     "FaultRule",
@@ -99,20 +114,29 @@ __all__ = [
     "ReplayToolProxy",
     "SliceResult",
     "SplitLeakageReport",
+    "StepDivergence",
     "ToolCall",
     "ToolResult",
     "Trajectory",
     "TrajectoryAuditReport",
+    "TrajectoryDiffReport",
     "Turn",
     "VerifierScore",
     "__version__",
     "check_group_leakage",
     "compact_trajectory",
     "deterministic_bootstrap_ci",
+    "diff_trajectories",
+    "diff_trajectory_pairs",
     "evaluate_ood_gate",
     "from_anthropic_messages",
+    "from_inspect_ai_sample",
+    "from_langgraph_state",
+    "from_mcp_jsonrpc_log",
     "from_openai_messages",
+    "from_openai_responses",
     "load_trajectory_jsonl",
+    "render_html_report",
     "render_markdown_report",
     "verify_invocation",
     "verify_tool_specs",

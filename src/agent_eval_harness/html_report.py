@@ -1,0 +1,169 @@
+"""Standalone, script-free audit views over the same evidence returned by the Python API."""
+
+import json
+from collections.abc import Mapping, Sequence
+from html import escape
+from typing import Any
+
+from ._core import canonical, sha256
+from .budget_guard import RepairGateReport
+from .diff import TrajectoryDiffReport
+from .mcp_verifier import ContractReport
+from .ood_gate import OODGateReport
+from .replay import ReplayReport
+from .trajectory import TrajectoryAuditReport
+
+_STYLE = """
+*{box-sizing:border-box}body{margin:0;background:#f5f6f2;color:#172d30;
+font:1rem/1.5 Inter,system-ui,sans-serif}main{max-width:68rem;margin:auto;padding:2rem 4%}
+h1,h2{line-height:1.2}h1{font-size:clamp(1.9rem,5vw,3.1rem);margin-bottom:1rem}
+h2{font-size:1.3rem;margin-top:2rem}header{border-top:5px solid #146159}
+section,header,details{padding:1rem;background:white;border-radius:.3rem;margin:.5rem 0}
+section h2{margin:.3rem 0 1rem}.kpis,.row{display:flex;flex-wrap:wrap;align-items:center;gap:.7rem}
+.kpis span,.badge{border-radius:.25rem;padding:.2rem .6rem;background:#e7efec}
+.badge.pass{color:#085942;background:#def4e8}.badge.fail{color:#922c22;background:#ffe7df}
+code,pre,h1,summary,.row span{overflow-wrap:anywhere}code{font-size:.85rem}
+pre{background:#f4f6f5;padding:.8rem;white-space:pre-wrap}summary{cursor:pointer}
+.row{margin:.65rem 0}.row span:first-child{flex:1 1 11rem}
+.row svg{flex:2 1 10rem;width:100%;max-width:23rem;height:1rem}
+small{color:#455b5e}svg line{stroke:#146159;stroke-width:3}svg circle,svg rect{fill:#146159}
+"""
+
+
+def _panel(label: str, data: Any) -> str:
+    content = json.dumps(data, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False)
+    return f"<details><summary>{escape(label, quote=True)}</summary><pre>{escape(content, quote=True)}</pre></details>"
+
+
+def _badge(passed: bool) -> str:
+    return '<b class="badge pass">PASS</b>' if passed else '<b class="badge fail">FAIL</b>'
+
+
+def _bars(title: str, counts: Mapping[str, int]) -> str:
+    maximum = max(1, *counts.values())
+    rows = []
+    for label, count in counts.items():
+        rows.append(
+            f'<div class="row"><span>{escape(label, quote=True)}</span>'
+            f'<svg aria-hidden="true" viewBox="0 0 300 16" preserveAspectRatio="none">'
+            f'<rect width="{300 * count / maximum:.3f}" height="12" y="2"/></svg>'
+            f"<strong>{count}</strong></div>"
+        )
+    return f"<section><h2>{escape(title, quote=True)}</h2>{''.join(rows)}</section>"
+
+
+def _intervals(report: OODGateReport) -> str:
+    slices = report.slice_results
+    if not slices:
+        return ""
+    lo = min(min(s.ci.lower, s.ci.mean) for s in slices)
+    hi = max(max(s.ci.upper, s.ci.mean) for s in slices)
+
+    def x(value: float) -> float:
+        return 150 if hi == lo else 5 + 290 * (value - lo) / (hi - lo)
+
+    label = "Paired score delta" if report.global_baseline is not None else "Candidate score"
+    rows = []
+    for s in slices:
+        ci = s.ci
+        rows.append(
+            f'<div class="row"><span>{escape(s.slice_name, quote=True)}</span>'
+            f'<svg aria-hidden="true" viewBox="0 0 300 16" preserveAspectRatio="none">'
+            f'<line x1="{x(ci.lower):.3f}" x2="{x(ci.upper):.3f}" y1="8" y2="8"/>'
+            f'<circle cx="{x(ci.mean):.3f}" cy="8" r="4"/></svg>'
+            f"<small>Mean {ci.mean:.4f} ({ci.confidence:.1%} CI "
+            f"{ci.lower:.4f} to {ci.upper:.4f})</small></div>"
+        )
+    return f"<section><h2>{label} by OOD slice</h2>{''.join(rows)}</section>"
+
+
+def render_html_report(
+    *,
+    trajectory_reports: Sequence[TrajectoryAuditReport] = (),
+    mcp_report: ContractReport | None = None,
+    replay_report: ReplayReport | None = None,
+    repair_report: RepairGateReport[Any] | None = None,
+    ood_report: OODGateReport | None = None,
+    diff_reports: Sequence[TrajectoryDiffReport] = (),
+    title: str = "Agent evaluation audit",
+    metadata: Mapping[str, Any] | None = None,
+    compaction_chars: tuple[int, int] | None = None,
+) -> str:
+    """Fingerprint the title and displayed evidence, including optional before/after char totals."""
+    checks: list[tuple[str, bool, Any]] = []
+    for t in trajectory_reports:
+        checks.append((f"Trajectory violations / {t.trajectory_id}", t.passed, t.model_dump()))
+    if mcp_report is not None:
+        checks.append(("MCP contract violations", mcp_report.passed, mcp_report.model_dump()))
+    if replay_report is not None:
+        checks.append(("Replay events", replay_report.passed, replay_report.model_dump()))
+    if repair_report is not None:
+        checks.append(
+            (
+                "Repair decisions and rollbacks",
+                repair_report.final_score.clean(),
+                {
+                    "initial_score": repair_report.initial_score.model_dump(),
+                    "final_score": repair_report.final_score.model_dump(),
+                    "committed_steps": repair_report.committed_steps,
+                    "rolled_back_steps": repair_report.rolled_back_steps,
+                    "trace": [d.model_dump() for d in repair_report.trace],
+                },
+            )
+        )
+    if ood_report is not None:
+        checks.append(("OOD slice results", ood_report.passed, ood_report.model_dump()))
+    for d in diff_reports:
+        checks.append(
+            (f"Divergences / {d.baseline_id} vs {d.candidate_id}", d.identical, d.model_dump())
+        )
+    info = dict(metadata or {})
+    fingerprint = sha256(
+        canonical(
+            {
+                "title": title,
+                "checks": checks,
+                "metadata": info,
+                "compaction_chars": compaction_chars,
+            }
+        )
+    )
+    passed = sum(ok for _, ok, _ in checks)
+    safe_title = escape(title, quote=True)
+    sections = [
+        (
+            '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f"<title>{safe_title}</title><style>{_STYLE}</style></head><body><main>"
+            f'<header><h1>{safe_title}</h1><div class="kpis">'
+            f"<span>{_badge(True)} {passed}</span><span>{_badge(False)} {len(checks) - passed}</span>"
+            f"<span>{len(trajectory_reports)} trajectories</span><span>{len(diff_reports)} pairs</span>"
+            f"</div><p>Report SHA-256 <code>{fingerprint}</code></p></header>"
+        )
+    ]
+    if trajectory_reports or diff_reports:
+        sections.append(
+            _bars(
+                "Trajectory findings",
+                {
+                    "Integrity violations": sum(len(t.violations) for t in trajectory_reports),
+                    "Divergences": sum(len(d.divergences) for d in diff_reports),
+                },
+            )
+        )
+    if compaction_chars is not None:
+        sections.append(
+            _bars(
+                "Compaction (payload characters)",
+                dict(zip(("Original", "Retained"), compaction_chars, strict=True)),
+            )
+        )
+    if ood_report is not None:
+        sections.append(_intervals(ood_report))
+    if checks:
+        sections.append("<h2>Inspection</h2>")
+        for label, ok, data in checks:
+            sections.append(_panel(f"{'PASS' if ok else 'FAIL'} / {label}", data))
+    if info:
+        sections.append(_panel("Report metadata", info))
+    return "\n".join([*sections, "</main></body></html>\n"])

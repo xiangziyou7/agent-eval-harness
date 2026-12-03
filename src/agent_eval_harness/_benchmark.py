@@ -1,10 +1,15 @@
 """Deterministic fixtures shared by the installed CLI and the source-tree runner."""
 
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from ._core import canonical, sha256, write_text
+from .adapters import (
+    from_inspect_ai_sample,
+    from_langgraph_state,
+    from_mcp_jsonrpc_log,
+    from_openai_responses,
+)
 from .budget_guard import (
     BudgetTracker,
     CircuitOpenError,
@@ -13,14 +18,32 @@ from .budget_guard import (
     HalfOpenCircuitBreaker,
     LoopOscillationError,
     MonotonicRepairGate,
+    RepairGateReport,
     RepairTool,
     VerifierScore,
 )
-from .mcp_verifier import MCPInvocation, MCPToolSpec, verify_invocation, verify_tool_specs
-from .ood_gate import EvalRecord, evaluate_ood_gate
-from .replay import FaultRule, InjectedFault, RecordingToolProxy, ReplayDriver, ReplayToolProxy
+from .diff import TrajectoryDiffReport, diff_trajectories
+from .html_report import render_html_report
+from .mcp_verifier import (
+    ContractReport,
+    ContractViolation,
+    MCPInvocation,
+    MCPToolSpec,
+    verify_invocation,
+    verify_tool_specs,
+)
+from .ood_gate import EvalRecord, OODGateReport, evaluate_ood_gate
+from .replay import (
+    FaultRule,
+    InjectedFault,
+    RecordingToolProxy,
+    ReplayDriver,
+    ReplayReport,
+    ReplayToolProxy,
+)
 from .trajectory import (
     Trajectory,
+    TrajectoryAuditReport,
     compact_trajectory,
     from_anthropic_messages,
     from_openai_messages,
@@ -82,7 +105,8 @@ def _conversation(i: int, bug: str | None) -> Trajectory:
     return parse(f"case-{i}", turns)
 
 
-def _trajectory() -> dict[str, Any]:
+def _trajectory() -> tuple[dict[str, Any], list[TrajectoryAuditReport]]:
+    audits = []
     defects = [
         "DUPLICATE_TOOL_CALL_ID",
         "ORPHAN_TOOL_CALL",
@@ -96,6 +120,7 @@ def _trajectory() -> dict[str, Any]:
     for i, bug in enumerate(expected):
         t = _conversation(i, bug)
         audit = verify_trajectory_integrity(t)
+        audits.append(audit)
         if bug is not None:
             caught += int(not audit.passed and bug in {v.code for v in audit.violations})
         else:
@@ -119,10 +144,10 @@ def _trajectory() -> dict[str, Any]:
         "original_chars": before,
         "compact_chars": after,
         "retained_ratio": after / before,
-    }
+    }, audits
 
 
-def _mcp() -> dict[str, Any]:
+def _mcp() -> tuple[dict[str, Any], ContractReport]:
     props: dict[str, Any] = {
         "page": {"type": "integer", "minimum": 1, "maximum": 8},
         "tags": {"type": "array", "items": {"type": "string"}},
@@ -158,11 +183,13 @@ def _mcp() -> dict[str, Any]:
         ({"type": "array", "items": {"type": "unknown"}}, "INVALID_SCHEMA_TYPE"),
     ]
     bad_specs = 0
+    violations: list[ContractViolation] = []
     for i, (prop, code) in enumerate(traps):
         report = verify_tool_specs(
             [MCPToolSpec(name=f"trap_{i}", input_schema={"properties": {"v": prop}})]
         )
         bad_specs += int(not report.passed and code in {v.code for v in report.violations})
+        violations.extend(report.violations)
     bad: list[tuple[dict[str, Any], str | None, str]] = [
         ({}, None, "MISSING_REQUIRED_ARG"),
         ({"page": True}, None, "ARG_TYPE_MISMATCH"),
@@ -179,12 +206,14 @@ def _mcp() -> dict[str, Any]:
             search, MCPInvocation(tool_name=search.name, arguments=args, response_text=response)
         )
         caught += int(expected in {v.code for v in issues})
+        violations.extend(issues)
     valid_report = verify_tool_specs(valid)
     fp = len({v.tool_name for v in valid_report.violations if v.severity == "error"})
-    fp += sum(
-        bool(verify_invocation(spec, MCPInvocation(tool_name=spec.name, arguments=args)))
-        for spec, args in clean
-    )
+    violations.extend(valid_report.violations)
+    for spec, args in clean:
+        issues = verify_invocation(spec, MCPInvocation(tool_name=spec.name, arguments=args))
+        fp += bool(issues)
+        violations.extend(issues)
     return {
         "passed": bad_specs == len(traps) and caught == len(bad) and not fp,
         "schemas": len(valid) + len(traps),
@@ -194,10 +223,15 @@ def _mcp() -> dict[str, Any]:
         "invalid_invocations": len(bad),
         "invocations_caught": caught,
         "false_positives": fp,
-    }
+    }, ContractReport(
+        passed=all(v.severity != "error" for v in violations),
+        violations=tuple(violations),
+        tools_checked=len(valid) + len(traps),
+        invocations_checked=len(clean) + len(bad),
+    )
 
 
-def _resilience() -> dict[str, Any]:
+def _resilience() -> tuple[dict[str, Any], ReplayReport, RepairGateReport[list[str]]]:
     now = [0.0]
     breaker = HalfOpenCircuitBreaker(failure_threshold=2, cooldown_seconds=4, clock=lambda: now[0])
     failure_states: list[CircuitState] = []
@@ -260,28 +294,32 @@ def _resilience() -> dict[str, Any]:
         score,
     )
     rollback = any(t.reason == "retention_floor" and not t.committed for t in repairs.trace)
-    return {
-        "passed": replay.passed
-        and replay.final_output == "result [INDEX]"
-        and replay.recovered_faults == len(faults)
-        and breaker.state == CircuitState.CLOSED
-        and failure_states == [CircuitState.CLOSED, CircuitState.OPEN]
-        and cooldown_blocks == 1
-        and loop
-        and rollback
-        and repairs.final_score.clean(),
-        "matched_steps": replay.matched_steps,
-        "injected": replay.faults_injected,
-        "recovered": replay.recovered_faults,
-        "breaker": breaker.state.value,
-        "cooldown_blocks": cooldown_blocks,
-        "loop_blocked": loop,
-        "rolled_back": repairs.rolled_back_steps,
-        "committed": repairs.committed_steps,
-    }
+    return (
+        {
+            "passed": replay.passed
+            and replay.final_output == "result [INDEX]"
+            and replay.recovered_faults == len(faults)
+            and breaker.state == CircuitState.CLOSED
+            and failure_states == [CircuitState.CLOSED, CircuitState.OPEN]
+            and cooldown_blocks == 1
+            and loop
+            and rollback
+            and repairs.final_score.clean(),
+            "matched_steps": replay.matched_steps,
+            "injected": replay.faults_injected,
+            "recovered": replay.recovered_faults,
+            "breaker": breaker.state.value,
+            "cooldown_blocks": cooldown_blocks,
+            "loop_blocked": loop,
+            "rolled_back": repairs.rolled_back_steps,
+            "committed": repairs.committed_steps,
+        },
+        replay,
+        repairs,
+    )
 
 
-def _ood() -> dict[str, Any]:
+def _ood() -> tuple[dict[str, Any], OODGateReport]:
     base: list[EvalRecord] = []
     candidate: list[EvalRecord] = []
     names = ("clean", "ood_noisy", "ood_adversarial")
@@ -338,23 +376,144 @@ def _ood() -> dict[str, Any]:
         "repeat_match": report == repeat,
         "negative_controls": 2,
         "rejected": rejected,
+    }, report
+
+
+def _adapters() -> tuple[dict[str, Any], list[TrajectoryAuditReport], list[TrajectoryDiffReport]]:
+    args = {"page": 1, "limit": 2}
+    base = from_openai_responses(
+        "responses",
+        [
+            {"type": "function_call", "name": "read", "call_id": "q", "arguments": canonical(args)},
+            {"type": "function_call_output", "call_id": "q", "output": "ok"},
+        ],
+    )
+
+    def inspect(name: str, arguments: dict[str, int]) -> Trajectory:
+        return from_inspect_ai_sample(
+            {
+                "id": "inspect-" + name,
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{"id": "q", "function": name, "arguments": arguments}],
+                    },
+                    {"role": "tool", "tool_call_id": "q", "content": "ok"},
+                ],
+            }
+        )
+
+    original_args = base.turns[0].tool_calls[0].arguments
+    reordered = inspect("read", dict(reversed(original_args.items())))
+    renamed = inspect("search", args)
+    modified = from_langgraph_state(
+        "langgraph",
+        {
+            "channel_values": {
+                "messages": [
+                    {
+                        "type": "ai",
+                        "tool_calls": [{"id": "q", "name": "read", "args": args | {"page": 3}}],
+                    },
+                    {"type": "tool", "tool_call_id": "q", "content": "ok"},
+                ]
+            }
+        },
+    )
+    failed = from_mcp_jsonrpc_log(
+        "mcp",
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": "q",
+                "method": "tools/call",
+                "params": {"name": "read", "arguments": args},
+            },
+            {"jsonrpc": "2.0", "id": "q", "error": {"code": -32603, "message": "unavailable"}},
+        ],
+    )
+    audits = [verify_trajectory_integrity(t) for t in (base, reordered, renamed, modified, failed)]
+    diffs = [diff_trajectories(base, t) for t in (renamed, modified, failed, reordered)]
+    expected = ["tool_choice_drift", "argument_drift", "tool_error_divergence"]
+    caught = sum(
+        [d.kind for d in report.divergences] == [kind]
+        for report, kind in zip(diffs[:3], expected, strict=True)
+    )
+
+    def render() -> str:
+        return render_html_report(
+            trajectory_reports=audits, diff_reports=diffs, title="<script>alert(1)</script>"
+        )
+
+    html = render()
+    digest = sha256(html)
+    repeat = digest == sha256(render())
+    order_changed = list(original_args) != list(reordered.turns[0].tool_calls[0].arguments)
+    escaped = "<script>" not in html and "&lt;script&gt;" in html
+    svg = "<svg " in html
+    return (
+        {
+            "passed": all(a.passed for a in audits)
+            and caught == 3
+            and order_changed and diffs[-1].identical
+            and repeat
+            and escaped
+            and svg,
+            "adapters": 4,
+            "drifts": len(expected),
+            "caught": caught,
+            "reordered_identical": order_changed and diffs[-1].identical,
+            "html_sha256": digest,
+            "repeat_match": repeat,
+            "escaped": escaped,
+            "svg": svg,
+        },
+        audits,
+        diffs,
+    )
+
+
+def _suite() -> tuple[dict[str, Any], str]:
+    trajectory, audits = _trajectory()
+    mcp, contracts = _mcp()
+    resilience, replay, repairs = _resilience()
+    ood, gate = _ood()
+    adapters, converted, diffs = _adapters()
+    summary = {
+        "trajectory": trajectory,
+        "mcp": mcp,
+        "resilience": resilience,
+        "ood": ood,
+        "adapters": adapters,
     }
+    passed = all(row["passed"] for row in summary.values())
+    html = render_html_report(
+        title=f"Offline benchmark / {'PASS' if passed else 'FAIL'}",
+        trajectory_reports=audits + converted,
+        mcp_report=contracts,
+        replay_report=replay,
+        repair_report=repairs,
+        ood_report=gate,
+        diff_reports=diffs,
+        metadata={"scenarios": summary},
+        compaction_chars=(trajectory["original_chars"], trajectory["compact_chars"]),
+    )
+    return summary, html
+
+
+def render_benchmark_report() -> str:
+    return _suite()[1]
 
 
 def run_suite() -> dict[str, Any]:
-    scenarios: dict[str, Callable[[], dict[str, Any]]] = {
-        "trajectory": _trajectory,
-        "mcp": _mcp,
-        "resilience": _resilience,
-        "ood": _ood,
-    }
-    return {name: run() for name, run in scenarios.items()}
+    return _suite()[0]
 
 
 def benchmark_table(summary: dict[str, Any]) -> str:
     t, m, r, o = (summary[k] for k in ("trajectory", "mcp", "resilience", "ood"))
     defects = m["invalid_schemas"] + m["invalid_invocations"]
     caught = m["schemas_caught"] + m["invocations_caught"]
+    adapters = summary["adapters"]
     return "\n".join(
         [
             "| Scenario | Observed result |",
@@ -378,6 +537,12 @@ def benchmark_table(summary: dict[str, Any]) -> str:
                 f"| OOD | {o['samples']} pairs, {o['slices']} slices, {o['baseline']:.4f} to {o['candidate']:.4f}, "
                 f"delta {o['delta']:+.4f} ({o['confidence']:.0%} CI {o['lower']:+.4f} to {o['upper']:+.4f}), "
                 f"{o['rejected']}/{o['negative_controls']} controls rejected ({o['rejected'] / o['negative_controls']:.0%}) |"
+            ),
+            (
+                f"| Adapters, diff and HTML | {adapters['adapters']} adapters, "
+                f"{adapters['caught']}/{adapters['drifts']} drifts identified, reordered keys identical "
+                f"{adapters['reordered_identical']}, HTML escaped {adapters['escaped']}, "
+                f"SVG {adapters['svg']}, repeat SHA-256 match {adapters['repeat_match']} |"
             ),
         ]
     )

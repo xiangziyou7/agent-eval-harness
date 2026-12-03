@@ -10,6 +10,9 @@
 flowchart LR
     Messages[Provider messages] --> Trace[Trajectory audit]
     Trace --> Compact[Whole-exchange compaction]
+    Trace --> Diff[Paired trajectory diff]
+    Diff --> HTML[Standalone HTML audit]
+    OOD --> HTML
     Tools[Tool schemas and payloads] --> MCP[Contract checks]
     Workflow[Workflow] --> Recorder[Recording proxy]
     Recorder --> Tape[Replay tape]
@@ -52,12 +55,30 @@ aeh compact trace.jsonl --out compact.jsonl --max-turns 8 --max-chars 8000
 aeh verify-mcp tools.json --invocations calls.jsonl --json
 aeh gate --candidate candidate.jsonl --baseline baseline.jsonl --out-md gate.md
 aeh benchmark --out-dir benchmark-results --check
+aeh diff base.jsonl trace.jsonl --json --fail-on-drift
+aeh report --trajectory trace.jsonl --baseline base.jsonl --candidate trace.jsonl --out audit.html
+aeh report --from-benchmark --out benchmark.html
 ```
 
-- **轨迹。** JSONL 的每行可以是原生轨迹，也可以是含 `trajectory_id` 和 `messages` 的对象。`format` 可指定 `openai`、`anthropic` 或 `native`。审计报告的轮次下标从零开始。`--max-tool-output-chars` 设置工具输出的长度告警阈值。压缩始终保留开头的系统轮次和最近的完整交互，因此结果可能超出预算。即使字符限额很小，也会保留完整截断标记。
+- **轨迹。** 每行 JSONL 存放一条完整轨迹。v0.2.0 支持下表七种格式，可通过行内 `format` 或 Python 加载器的 `format=` 显式指定。特征明确的载荷会自动识别。仅有角色和文本的记录可能对应多种框架，建议显式指定格式。审计报告的轮次下标从零开始。`--max-tool-output-chars` 设置工具输出的长度告警阈值。压缩始终保留开头的系统轮次和最近的完整交互，因此结果可能超出预算。即使字符限额很小，也会保留完整截断标记。
 - **MCP。** 工具声明使用 JSON 数组，或使用含 `tools` 数组的 MCP 列表响应。每条调用记录包含 `tool_name`、`arguments` 和可选的 `response_text`。校验范围包括基础类型及其联合、对象属性、必填字段、额外属性、数组元素、枚举、数值上下界和默认值类型。凭据检查在参数键名、值和响应文本中匹配已支持的模式。
 - **门禁。** 每条 JSONL 记录提供 `sample_id`、`group_id`、`slice_name`、数值 `score` 和布尔值 `passed`。可选字段 `latency_ms` 和 `tokens` 也计入清单哈希。基线和候选记录按样本与切片的组合键唯一配对，并要求组别一致。阈值作用于平均得分。有基线时，在切片内及全局分别对样本配对差值做重采样。单独评估候选时，切片区间描述候选均值。Python 接口的 `splits_for_leakage_check` 参数用于检查跨集合的组别泄漏。
 - **退出码。** 检查通过返回 `0`，评估失败返回 `1`，输入无效或文件错误返回 `2`。校验命令支持 `--json`。
+
+| 格式 | 每行载荷 |
+|---|---|
+| `native` | `trajectory_id` 和 `turns` |
+| `openai`、`anthropic` | Chat Completions 或 Anthropic Messages 的 `messages` |
+| `openai_responses` | 按执行顺序排列的 `items`，或 `input` 和 `output` 数组 |
+| `inspect_ai` | 含 `id` 和 `messages` 的 EvalSample，也可放在 `sample` 字段中 |
+| `langgraph` | 含 `messages` 或 `channel_values.messages` 的状态，也可放在 `state` 字段中 |
+| `mcp_jsonrpc` | 含 JSON-RPC 请求和响应的 `frames` 数组 |
+
+`Trajectory.metadata` 保存 Inspect 评分和样本元数据、Responses 推理摘要，以及 LangGraph 工具附带的 artifact。MCP 适配器按请求 ID 关联并发响应，完整性检查可定位缺少响应或找不到请求的记录。
+
+`diff` 按唯一轨迹 ID 配对，再按顺序对齐轮次和工具调用，报告最早出现的差异。比较范围包括工具选择、参数、错误标志、最终助手文本和轮次数。参数摘要使用规范 JSON，变更键指参数对象的顶层字段。新增或替换项的轮次来自候选轨迹，缺失项的轮次来自基线。启用 `--fail-on-drift` 时，检测到差异返回 1。
+
+`report` 将可展开的证据、内联图表和 SHA-256 指纹写入独立 HTML。可以组合多个文件输入，也可以单独运行内置基准。报告写入成功返回 0，报告内保留各项检查的通过或失败状态。基准中包含刻意构造的缺陷样本。
 
 ## 回放与执行保护
 
@@ -82,6 +103,7 @@ assert report.passed and report.final_output == "INDEX"
 | MCP | 10 schemas, 12 invocations, 13/13 traps caught (100%), 0 false positives |
 | Replay and repair | 3 steps matched, 2/2 faults recovered, circuit CLOSED, loop blocked True, 1 rolled back, 1 committed |
 | OOD | 60 pairs, 3 slices, 0.9000 to 0.9250, delta +0.0250 (95% CI +0.0222 to +0.0278), 2/2 controls rejected (100%) |
+| Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 
 表格直接取自基准输出。轨迹场景统计消息正文、规范化参数和工具结果的字符数，保留比例的分母为压缩前字符数。OOD 负对照分别引入跨集合组别泄漏和仅发生在对抗切片的退化。置信区间按样本配对差值进行百分位自助法估计。这些数值对应仓库内的合成场景。
 
