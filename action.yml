@@ -1,0 +1,48 @@
+name: Agent evaluation harness
+description: Run a trajectory audit, OOD gate, reliability check, handoff audit or benchmark.
+inputs:
+  command:
+    description: One of audit, ood-gate, reliability, handoffs, fuzz-mcp or benchmark.
+    default: benchmark
+  args:
+    description: CLI arguments as a JSON array of strings.
+    default: '[]'
+  python-version:
+    description: Python runtime (3.11 or later).
+    default: '3.11'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: ${{ inputs.python-version }}
+    - name: Install harness from this action revision
+      shell: python -I {0}
+      run: |
+        import os
+        import subprocess
+        import sys
+        subprocess.run([sys.executable, "-I", "-m", "pip", "install", os.environ["GITHUB_ACTION_PATH"]], check=True)
+    - name: Evaluate
+      shell: python -I {0}
+      env:
+        AEH_COMMAND: ${{ inputs.command }}
+        AEH_ARGS: ${{ inputs.args }}
+      run: |
+        import json
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+
+        command = os.environ["AEH_COMMAND"]
+        if command not in {"audit", "ood-gate", "reliability", "handoffs", "benchmark", "fuzz-mcp"}:
+            sys.exit("Unknown evaluation command")
+        args = json.loads(os.environ["AEH_ARGS"])
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            sys.exit("Expected a JSON array of CLI arguments")
+        result = subprocess.run([sys.executable, "-I", "-m", "agent_eval_harness.cli", command, *args])
+        status = {0: "PASS", 1: "FAIL"}.get(result.returncode, "ERROR")
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+            summary.write(f"### Agent evaluation\n\n`{command}` **{status}** (exit {result.returncode})\n")
+        sys.exit(result.returncode)

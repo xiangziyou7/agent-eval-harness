@@ -8,8 +8,10 @@ from typing import Any
 from ._core import canonical, sha256
 from .budget_guard import RepairGateReport
 from .diff import TrajectoryDiffReport
+from .handoff import HandoffAuditReport
+from .mcp_fuzzer import FuzzSuiteResult
 from .mcp_verifier import ContractReport
-from .ood_gate import OODGateReport
+from .ood_gate import OODGateReport, PairedSignificanceReport
 from .reliability import ReliabilityReport
 from .replay import ReplayReport
 from .trajectory import TrajectoryAuditReport
@@ -158,6 +160,30 @@ def _pareto_panel(report: OODGateReport) -> str:
     )
 
 
+def _significance_panel(report: PairedSignificanceReport) -> str:
+    delta = report.observed_mean_delta
+    mde = report.mde_80_power
+    scale = max(abs(delta), mde or 0.0)
+    rows = []
+    for label, value in (("Absolute mean change", abs(delta)), ("80% power MDE", mde)):
+        if value is None:
+            rows.append(f"<p>{label} unavailable for a single pair</p>")
+        else:
+            width = value / scale * 300 if scale else 0
+            rows.append(
+                f'<div class="row"><span>{label}</span><svg aria-hidden="true" viewBox="0 0 300 16">'
+                f'<rect width="{width:.3f}" height="12" y="2"/></svg><strong>{value:.5g}</strong></div>'
+            )
+    return (
+        "<section><h2>Paired permutation significance and MDE</h2>"
+        f"<p>{report.n_pairs} pairs, {report.n_permutations} permutations ({report.exact_or_mc}). "
+        f"Mean change {delta:+.5g}, two-sided p {report.two_sided_p_value:.5g}, "
+        f"improvement p {report.one_sided_improvement_p_value:.5g}.</p>"
+        + "".join(rows)
+        + "</section>"
+    )
+
+
 def render_html_report(
     *,
     trajectory_reports: Sequence[TrajectoryAuditReport] = (),
@@ -166,6 +192,9 @@ def render_html_report(
     repair_report: RepairGateReport[Any] | None = None,
     ood_report: OODGateReport | None = None,
     reliability_report: ReliabilityReport | None = None,
+    handoff_report: HandoffAuditReport | None = None,
+    significance: PairedSignificanceReport | None = None,
+    fuzz_result: FuzzSuiteResult | None = None,
     diff_reports: Sequence[TrajectoryDiffReport] = (),
     title: str = "Agent evaluation audit",
     metadata: Mapping[str, Any] | None = None,
@@ -195,6 +224,12 @@ def render_html_report(
         )
     if ood_report is not None:
         checks.append(("OOD slice results", ood_report.passed, ood_report.model_dump()))
+        if significance is None:
+            significance = ood_report.significance
+    if handoff_report is not None:
+        checks.append(("Handoff audit", handoff_report.passed, handoff_report.model_dump()))
+    if fuzz_result is not None:
+        checks.append(("MCP fuzz cases", fuzz_result.passed, fuzz_result.model_dump(mode="json")))
     if reliability_report is not None:
         checks.append(
             ("Trial reliability", reliability_report.passed, reliability_report.model_dump())
@@ -211,6 +246,7 @@ def render_html_report(
                 "checks": checks,
                 "metadata": info,
                 "compaction_chars": compaction_chars,
+                **({"significance": significance.model_dump()} if significance else {}),
             }
         )
     )
@@ -250,6 +286,32 @@ def render_html_report(
             sections.append(_pareto_panel(ood_report))
     if reliability_report is not None:
         sections.append(_reliability_curve(reliability_report))
+    if handoff_report:
+        sections.append(
+            _bars(
+                "Multi-agent handoff DAG",
+                {
+                    "Spans": handoff_report.total_spans,
+                    "Roots": len(handoff_report.root_span_ids),
+                    "Maximum depth": handoff_report.max_observed_depth,
+                    "Defects": len(handoff_report.defects),
+                },
+            )
+        )
+    if significance:
+        sections.append(_significance_panel(significance))
+    if fuzz_result:
+        sections.append(
+            _bars(
+                "MCP fuzzer coverage",
+                {
+                    "Valid cases": fuzz_result.valid_cases_generated,
+                    "Invalid cases": fuzz_result.invalid_cases_generated,
+                    "Contract mismatches": fuzz_result.contract_mismatches,
+                    "Handler crashes": fuzz_result.handler_crashes,
+                },
+            )
+        )
     if checks:
         sections.append("<h2>Inspection</h2>")
         for label, ok, data in checks:

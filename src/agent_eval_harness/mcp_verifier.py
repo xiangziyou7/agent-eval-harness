@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from collections.abc import Iterator, Sequence
@@ -24,6 +25,10 @@ class MCPToolSpec(Model):
     description: str = ""
     input_schema: dict[str, Any]
     read_only: bool = False
+    output_schema: dict[str, Any] | None = None
+
+
+MCPToolSchema = MCPToolSpec
 
 
 class MCPInvocation(Model):
@@ -56,8 +61,6 @@ _UNSUPPORTED = {
     "then",
     "else",
     "multipleOf",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
     "contains",
     "prefixItems",
     "patternProperties",
@@ -151,8 +154,12 @@ def _local_issues(
         yield _violation(
             name, path, "INVALID_SCHEMA_TYPE", "Expected boolean or schema for additionalProperties"
         )
-    for key in ("minimum", "maximum"):
-        if key in schema and type(schema[key]) not in (int, float):
+    for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+        if key in schema and (
+            type(schema[key]) not in (int, float)
+            or isinstance(schema[key], float)
+            and not math.isfinite(schema[key])
+        ):
             yield _violation(name, path, "INVALID_SCHEMA_TYPE", f"{key} requires a number")
 
     for key in ("minLength", "maxLength", "minItems", "maxItems"):
@@ -303,6 +310,12 @@ def verify_tool_specs(
         issues.extend(
             _schema_issues(spec.name, spec.input_schema, "$", allow_null_optional_default)
         )
+        if spec.output_schema is not None:
+            issues.extend(
+                _schema_issues(
+                    spec.name, spec.output_schema, "$output", allow_null_optional_default
+                )
+            )
     return ContractReport(
         passed=all(v.severity != "error" for v in issues),
         tools_checked=len(specs),
@@ -470,7 +483,12 @@ class _InvocationValidator:
         if (
             isinstance(value, (int, float))
             and not isinstance(value, bool)
-            and (value < schema.get("minimum", value) or value > schema.get("maximum", value))
+            and (
+                value < schema.get("minimum", value)
+                or value > schema.get("maximum", value)
+                or ("exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"])
+                or ("exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"])
+            )
         ):
             yield _violation(name, path, "ARG_OUT_OF_RANGE", "Value outside bounds")
         if isinstance(value, str):
@@ -508,6 +526,16 @@ class _InvocationValidator:
                     yield from self.validate(child, entry, field)
 
 
+def _nonfinite(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, list):
+        return any(map(_nonfinite, value))
+    if isinstance(value, dict):
+        return any(map(_nonfinite, value.values()))
+    return False
+
+
 def verify_invocation(
     spec: MCPToolSpec,
     invocation: MCPInvocation,
@@ -530,6 +558,8 @@ def verify_invocation(
             "UNSUPPORTED_SCHEMA_KEYWORD",
         }
     ]
+    if _nonfinite(invocation.arguments):
+        invalid.append(_violation(spec.name, "$", "ARG_NONFINITE", "Expected finite JSON numbers"))
     issues.extend(
         invalid
         or _InvocationValidator(spec.name, spec.input_schema).validate(
@@ -549,3 +579,31 @@ def verify_invocation(
         for rule in registry.invocation_rules:
             issues.extend(rule(spec, invocation))
     return issues
+
+
+class MCPContractVerifier:
+    """Validate input and structured output using the same schema dialect."""
+
+    @staticmethod
+    def verify_arguments(
+        schema: MCPToolSchema, arguments: dict[str, Any]
+    ) -> list[ContractViolation]:
+        return verify_invocation(
+            schema, MCPInvocation(tool_name=schema.name, arguments=arguments), check_secrets=False
+        )
+
+    @staticmethod
+    def verify_output(schema: MCPToolSchema, value: Any) -> list[ContractViolation]:
+        root = schema.output_schema
+        if root is None:
+            return []
+        errors = [
+            v for v in _schema_issues(schema.name, root, "$output", False) if v.severity == "error"
+        ]
+        if errors:
+            return errors
+        try:
+            canonical(value)
+        except (TypeError, ValueError):
+            return [_violation(schema.name, "$output", "INVALID_OUTPUT", "Expected JSON output")]
+        return list(_InvocationValidator(schema.name, root).validate(root, value, "$output"))

@@ -7,12 +7,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from ._benchmark import benchmark, render_benchmark_report
 from ._core import canonical, jsonl, write_text
 from .diff import TrajectoryDiffReport, diff_trajectory_pairs
+from .handoff import AgentSpan, HandoffTreeBudget, HandoffVerifier
 from .html_report import render_html_report
+from .mcp_fuzzer import MCPContractFuzzer
 from .mcp_verifier import (
     ContractReport,
     ContractViolation,
@@ -34,7 +36,9 @@ from .trajectory import compact_trajectory, load_trajectory_jsonl, verify_trajec
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aeh", description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
-    verify = subs.add_parser("verify-trajectory", help="audit each transcript in a JSONL file")
+    verify = subs.add_parser(
+        "verify-trajectory", aliases=["audit"], help="audit each transcript in a JSONL file"
+    )
     verify.add_argument("file", type=Path)
     verify.add_argument("--max-tool-output-chars", type=int, default=65536)
     compact = subs.add_parser("compact", help="retain whole tool exchanges")
@@ -45,12 +49,23 @@ def _parser() -> argparse.ArgumentParser:
     mcp = subs.add_parser("verify-mcp", help="validate tool declarations and calls")
     mcp.add_argument("specs", type=Path)
     mcp.add_argument("--invocations", type=Path)
-    gate = subs.add_parser("gate", help="evaluate paired regression and slice thresholds")
+    fuzz = subs.add_parser("fuzz-mcp", help="probe MCP tool input contracts")
+    fuzz.add_argument("schemas", type=Path)
+    fuzz.add_argument("--tool")
+    fuzz.add_argument("--seed", type=int, default=0)
+    fuzz.add_argument("--max-cases", type=int, default=64)
+    handoffs = subs.add_parser("handoffs", help="audit a JSON array of agent spans")
+    handoffs.add_argument("spans", type=Path)
+    handoffs.add_argument("--budget", type=Path)
+    gate = subs.add_parser(
+        "gate", aliases=["ood-gate"], help="evaluate paired regression and slice thresholds"
+    )
     gate.add_argument("--candidate", type=Path, required=True)
     gate.add_argument("--baseline", type=Path)
     gate.add_argument("--min-global", type=float, default=0.90)
     gate.add_argument("--min-slice", type=float, default=0.85)
     gate.add_argument("--seed", type=int, default=20261203)
+    gate.add_argument("--max-p-value", type=float)
     gate.add_argument("--out-md", type=Path)
     for flag in ("max-p95-latency-ratio", "max-mean-token-ratio", "max-mean-cost-ratio"):
         gate.add_argument("--" + flag, type=float)
@@ -79,12 +94,12 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument("--invocations", type=Path)
     report.add_argument("--reliability", type=Path, help="trial JSONL or reliability report JSON")
     report.add_argument("--from-benchmark", action="store_true")
-    for cmd in (verify, mcp, gate, diff, reliability):
+    for cmd in (verify, mcp, gate, diff, reliability, handoffs, fuzz):
         cmd.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     return parser
 
 
-def _contracts(path: Path, invocations: Path | None) -> ContractReport:
+def _tool_specs(path: Path) -> list[MCPToolSpec]:
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
     if isinstance(raw, dict):
         raw = raw.get("tools", [raw])
@@ -99,9 +114,15 @@ def _contracts(path: Path, invocations: Path | None) -> ContractReport:
                 "name": item["name"],
                 "description": item.get("description", ""),
                 "input_schema": item["inputSchema"],
+                "output_schema": item.get("outputSchema"),
                 "read_only": item.get("annotations", {}).get("readOnlyHint", False),
             }
         specs.append(MCPToolSpec.model_validate(item))
+    return specs
+
+
+def _contracts(path: Path, invocations: Path | None) -> ContractReport:
+    specs = _tool_specs(path)
     report = verify_tool_specs(specs)
     issues = list(report.violations)
     by_name = {s.name: s for s in specs}
@@ -225,7 +246,35 @@ def _run(args: argparse.Namespace) -> int:
         write_text(args.out, "".join(line + "\n" for line in lines))
         return 0
     data: Any
-    if args.command == "verify-trajectory":
+    if args.command == "handoffs":
+        spans = TypeAdapter(list[AgentSpan]).validate_json(
+            args.spans.read_text(encoding="utf-8-sig")
+        )
+        budget = (
+            HandoffTreeBudget.model_validate_json(args.budget.read_bytes()) if args.budget else None
+        )
+        handoff = HandoffVerifier(budget).verify(spans)
+        passed, data = handoff.passed, handoff.model_dump()
+        human = "\n".join(
+            [
+                f"Handoffs {'PASS' if passed else 'FAIL'} / {handoff.total_spans} spans",
+                *(f"{v.code} {v.span_id or ''}" for v in handoff.defects),
+            ]
+        )
+    elif args.command == "fuzz-mcp":
+        specs = [s for s in _tool_specs(args.schemas) if args.tool is None or s.name == args.tool]
+        if not specs or len({s.name for s in specs}) != len(specs):
+            raise ValueError("expected one or more uniquely named matching tools")
+        fuzzer = MCPContractFuzzer(args.seed)
+        suites = [fuzzer.fuzz_tool(s, max_cases=args.max_cases) for s in specs]
+        data = [s.model_dump(mode="json") for s in suites]
+        passed = all(s.passed for s in suites)
+        human = "\n".join(
+            f"{s.tool_name} {'PASS' if s.passed else 'FAIL'} / {s.total_cases} cases, "
+            f"{s.contract_mismatches} mismatches"
+            for s in suites
+        )
+    elif args.command in ("verify-trajectory", "audit"):
         reports = [
             verify_trajectory_integrity(t, max_tool_output_chars=args.max_tool_output_chars)
             for t in load_trajectory_jsonl(args.file)
@@ -282,6 +331,7 @@ def _run(args: argparse.Namespace) -> int:
             min_global_score=args.min_global,
             min_slice_score=args.min_slice,
             seed=args.seed,
+            max_p_value=args.max_p_value,
             max_p95_latency_ratio=args.max_p95_latency_ratio,
             max_mean_token_ratio=args.max_mean_token_ratio,
             max_mean_cost_ratio=args.max_mean_cost_ratio,

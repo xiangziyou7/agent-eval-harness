@@ -28,11 +28,21 @@ from .diff import (
     diff_trajectories,
     diff_trajectory_pairs,
 )
+from .handoff import (
+    AgentSpan,
+    HandoffAuditReport,
+    HandoffDefect,
+    HandoffTreeBudget,
+    HandoffVerifier,
+)
 from .html_report import render_html_report
+from .mcp_fuzzer import FuzzCase, FuzzSuiteResult, MCPContractFuzzer
 from .mcp_verifier import (
     ContractReport,
     ContractViolation,
+    MCPContractVerifier,
     MCPInvocation,
+    MCPToolSchema,
     MCPToolSpec,
     verify_invocation,
     verify_tool_specs,
@@ -40,13 +50,17 @@ from .mcp_verifier import (
 from .ood_gate import (
     BootstrapCI,
     EvalRecord,
+    OODGate,
     OODGateConfig,
     OODGateReport,
+    OODGateResult,
+    PairedSignificanceReport,
     ParetoMetrics,
     ParetoSummary,
     SliceResult,
     SplitLeakageReport,
     check_group_leakage,
+    compute_paired_significance,
     deterministic_bootstrap_ci,
     evaluate_ood_gate,
     render_markdown_report,
@@ -97,9 +111,10 @@ from .trajectory import (
     verify_trajectory_integrity,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
+    "AgentSpan",
     "BootstrapCI",
     "BudgetExceededError",
     "BudgetSnapshot",
@@ -112,16 +127,28 @@ __all__ = [
     "EvalRecord",
     "ExecutionBudget",
     "FaultRule",
+    "FuzzCase",
+    "FuzzSuiteResult",
     "HalfOpenCircuitBreaker",
+    "HandoffAuditReport",
+    "HandoffDefect",
+    "HandoffTreeBudget",
+    "HandoffVerifier",
     "InjectedFault",
     "IntegrityViolation",
     "LoopOscillationError",
+    "MCPContractFuzzer",
+    "MCPContractVerifier",
     "MCPInvocation",
     "MCPInvocationRule",
+    "MCPToolSchema",
     "MCPToolSpec",
     "MonotonicRepairGate",
+    "OODGate",
     "OODGateConfig",
     "OODGateReport",
+    "OODGateResult",
+    "PairedSignificanceReport",
     "ParetoMetrics",
     "ParetoSummary",
     "RecordedStep",
@@ -157,6 +184,7 @@ __all__ = [
     "__version__",
     "check_group_leakage",
     "compact_trajectory",
+    "compute_paired_significance",
     "deterministic_bootstrap_ci",
     "diff_trajectories",
     "diff_trajectory_pairs",

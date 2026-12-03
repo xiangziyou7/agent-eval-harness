@@ -1,10 +1,14 @@
 import hashlib
 import json
+import re
 import runpy
+import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 from agent_eval_harness._benchmark import benchmark_table, run_suite
 from agent_eval_harness.cli import main
@@ -127,7 +131,15 @@ def test_benchmark_entry_points_and_readme_metrics(tmp_path, monkeypatch, capsys
     assert report["suite_sha256"] == hashlib.sha256(payload).hexdigest()
     assert report["passed"] and report["repeat_match"]
     live = run_suite()
-    assert set(live) == {"trajectory", "mcp", "resilience", "ood", "adapters", "reliability"}
+    assert set(live) == {
+        "trajectory",
+        "mcp",
+        "resilience",
+        "ood",
+        "adapters",
+        "reliability",
+        "handoffs",
+    }
     assert (
         live["ood"]["manifest_sha256"]
         == "0773091894ff0d54257ae92af99b68eea6b6ab4a242ed4d8d07389601bdc6d14"
@@ -135,10 +147,121 @@ def test_benchmark_entry_points_and_readme_metrics(tmp_path, monkeypatch, capsys
     assert live["reliability"]["caught"] == live["reliability"]["schema_traps"] == 4
     assert live["reliability"]["plugin_calls"] == live["reliability"]["stream_count"] == 500
     assert live == report["scenarios"]
+    h = live["handoffs"]
+    assert h["caught"] == 2 and h["p_two_sided"] == 2 / h["permutations"]
+    assert h["mde"] > 0 and h["invalid"] > 0 and h["mismatches"] == 0
     table = benchmark_table(live)
     assert md.split("\n\n")[1] == table
     for name in ("README.md", "README_zh.md"):
         doc = (ROOT / name).read_text(encoding="utf-8")
-        assert "v0.3.0" in doc
+        assert "v0.4.0" in doc
         start = doc.index("| Scenario | Observed result |")
         assert doc[start:].split("\n\n", 1)[0] == table
+
+
+def test_version_and_exports():
+    import agent_eval_harness as aeh
+
+    assert (
+        aeh.__version__
+        == tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+        == "0.4.0"
+    )
+    assert all(hasattr(aeh, name) for name in aeh.__all__)
+    assert aeh.OODGateReport is aeh.OODGateResult
+    assert aeh.MCPToolSpec is aeh.MCPToolSchema
+
+
+def test_handoffs_cli_budget_and_array_allowlist(tmp_path, capsys):
+    root = {"span_id": "r", "agent_id": "a", "status": "completed", "allowed_delegatees": ["b"]}
+    child = {"span_id": "c", "agent_id": "b", "parent_span_id": "r", "status": "completed"}
+    path = write(tmp_path / "spans.json", [child, root])
+    budget = write(
+        tmp_path / "budget.json",
+        {
+            "max_depth": 0,
+            "max_total_tokens": 0,
+            "max_total_cost_usd": 0.0,
+            "max_total_tool_calls": 0,
+        },
+    )
+    assert main(["handoffs", path, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["topological_order"] == ["r", "c"]
+    assert main(["handoffs", path, "--budget", budget]) == 1
+    assert "max_depth_exceeded c" in capsys.readouterr().out
+    assert main(["handoffs", budget]) == 2
+
+
+def test_fuzz_cli_wire_format_filter_and_limit(tmp_path, capsys):
+    path = write(
+        tmp_path / "tools.json",
+        {
+            "tools": [
+                {
+                    "name": "n",
+                    "inputSchema": {"properties": {"n": {"type": "integer"}}},
+                    "outputSchema": {"type": "integer"},
+                },
+                {"name": "empty", "input_schema": {}},
+            ]
+        },
+    )
+    args = ["fuzz-mcp", path, "--tool", "n", "--json", "--seed", "17"]
+    assert main(args) == 0
+    first = capsys.readouterr().out
+    assert main(args) == 0 and capsys.readouterr().out == first
+    (suite,) = json.loads(first)
+    assert suite["passed"] and suite["seed"] == 17 and suite["tool_name"] == "n"
+    assert any(c["mutation_kind"] == "non_finite" for c in suite["cases"])
+    assert main(["fuzz-mcp", path, "--max-cases", "1"]) == 0
+    assert "empty PASS / 1 cases" in capsys.readouterr().out
+    assert main(["fuzz-mcp", path, "--tool", "absent"]) == 2
+
+
+def test_ood_alias_and_significance_option(tmp_path, capsys):
+    path = write(
+        tmp_path / "rows",
+        {"sample_id": "s", "group_id": "g", "slice_name": "s", "score": 1, "passed": True},
+    )
+    assert (
+        main(
+            ["ood-gate", "--candidate", path, "--baseline", path, "--max-p-value", ".05", "--json"]
+        )
+        == 1
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert (
+        report["significance"]["two_sided_p_value"] == 1
+        and "max_p_value" in report["failure_reasons"]
+    )
+
+
+@pytest.mark.parametrize("exit_code,status", [(0, "PASS"), (1, "FAIL"), (2, "ERROR")])
+def test_composite_action_invokes_literal_arguments_and_propagates_status(
+    tmp_path, monkeypatch, exit_code, status
+):
+    action = yaml.safe_load((ROOT / "action.yml").read_text(encoding="utf-8"))
+    assert action["runs"]["using"] == "composite"
+    setup, install, evaluate = action["runs"]["steps"]
+    assert re.fullmatch(r"actions/setup-python@[0-9a-f]{40}", setup["uses"])
+    assert setup["with"]["python-version"] == "${{ inputs.python-version }}"
+    assert action["inputs"]["python-version"]["default"] == "3.11"
+    assert "GITHUB_ACTION_PATH" in install["run"]
+    argv = []
+
+    def run(cmd):
+        argv.extend(cmd)
+        return subprocess.CompletedProcess(cmd, exit_code)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    dest = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(dest))
+    monkeypatch.setenv("AEH_COMMAND", "handoffs")
+    monkeypatch.setenv("AEH_ARGS", json.dumps(["spans with spaces.json", "--json"]))
+    step = tmp_path / "evaluate.py"
+    step.write_text(evaluate["run"], encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(step), run_name="__main__")
+    assert argv[-3:] == ["handoffs", "spans with spaces.json", "--json"]
+    assert argv[:4] == [sys.executable, "-I", "-m", "agent_eval_harness.cli"]
+    assert exc.value.code == exit_code and status in dest.read_text()

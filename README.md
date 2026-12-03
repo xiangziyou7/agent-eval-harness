@@ -95,6 +95,43 @@ A tape stores canonical arguments, their SHA-256 and recorded text outcomes in s
 
 Pass an `ExecutionBudget` or a `BudgetTracker` to replay to limit attempts. Token and cost limits use caller-supplied usage in the tracker. Wall-time checks run at admission. A circuit breaker tracks the calls routed through that instance. `with breaker.probe()` accounts for success, exceptions and cancellation. For repairs, supply deterministic `RepairTool` functions and a verifier to `MonotonicRepairGate.run`. Tools receive isolated state copies. The report records retention failures, rank comparisons and the final committed state.
 
+## v0.4.0 handoffs, paired significance and tool fuzzing
+
+| Check | CLI | Python API |
+|---|---|---|
+| Delegation and tree budgets | `aeh handoffs spans.json --budget budget.json --json` | `HandoffVerifier(budget, allowed_edges).verify(spans)` |
+| Evidence of a paired improvement | `aeh ood-gate --baseline base.jsonl --candidate candidate.jsonl --max-p-value 0.05 --json` | `compute_paired_significance(baseline_scores, candidate_scores)`, `OODGate(config).evaluate(candidate, baseline=baseline)` |
+| MCP input and output contracts | `aeh fuzz-mcp tools.json --tool lookup --seed 7 --max-cases 64 --json` | `MCPContractFuzzer(seed=7).fuzz_tool(schema, handler)` |
+
+A handoff file is a JSON array. Each span supplies `span_id`, `agent_id` and `status`. A child points to its parent through `parent_span_id`. Roots have depth zero. The verifier checks both the global edge allowlist and each parent's optional `allowed_delegatees`. The topological order covers unambiguous spans reachable from roots. Resource totals include every submitted span, including duplicates and disconnected records.
+
+```json
+[{"span_id":"r","agent_id":"planner","status":"completed","allowed_delegatees":["worker"]},
+ {"span_id":"c","agent_id":"worker","parent_span_id":"r","status":"completed","tokens_used":12}]
+```
+
+A budget object supplies `max_depth`, `max_total_tokens`, `max_total_cost_usd` and `max_total_tool_calls`. Add `max_fanout_per_span` to cap direct children. Omit the budget file to run structural checks alone.
+
+For paired scores, the report counts two-sided and directional tails over all sign flips through 12 pairs. Larger samples use 5,000 seeded draws by default and add one to both the Monte Carlo tail count and the denominator. The significance flag uses the two-sided p-value. The optional OOD threshold uses the one-sided improvement p-value and requires a baseline. For constant differences the conservative policy reports both p-values as 1 and Cohen's d as 0. The 80% power MDE is a normal approximation at two-sided alpha 0.05, in score units. It requires at least two pairs.
+
+The fuzzer starts with required-only and full payloads, then probes boundaries, types and composition. A separate JSON Schema validator determines each probe's expected result. Control characters can be valid in unrestricted JSON strings. A non-finite probe passes a Python NaN to the verifier and records `"NaN"` in JSON under mutation kind `non_finite`. An optional Python handler receives a copy of each accepted valid payload. If the tool declares `output_schema`, the suite also verifies its returned value. Fixture synthesis is bounded and raises a generation error when it cannot construct a witness.
+
+### GitHub Action
+
+In a workflow in this repository, run the composite action after checkout. In another repository, replace `./` with the harness repository and a reviewed full commit SHA. The runner writes the command status to the step summary and propagates its exit code.
+
+```yaml
+steps:
+  - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+  - uses: ./
+    with:
+      command: benchmark
+      args: '["--check"]'
+      python-version: '3.11'
+```
+
+The action also accepts `audit`, `ood-gate`, `reliability`, `handoffs` and `fuzz-mcp`. Supply arguments as a JSON array of strings. `audit` and `ood-gate` are CLI aliases for `verify-trajectory` and `gate`.
+
 ## Repeated trials and resource budgets in v0.3.0
 
 Write one trial per JSONL line. Each row needs a task ID, a stable slice, a unique nonnegative trial index within the task and a boolean outcome.
@@ -145,6 +182,7 @@ MCP verification resolves internal JSON Pointers and checks every schema branch 
 | OOD | 60 pairs, 3 slices, 0.9000 to 0.9250, delta +0.0250 (95% CI +0.0222 to +0.0278), 2/2 controls rejected (100%) |
 | Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 | Reliability, schema composition and streaming | k=1/3/5 pass@k 0.533/0.667/0.667, pass^k 0.533/0.367/0.333, 1 flaky task, drop rejected True, 4/4 schema traps caught, 0 false positives, 500 traces, 500 plugin calls, 0 findings, budget rejected True |
+| Multi-agent handoffs, permutation significance and MCP fuzzing | 3 spans, depth 1, 2/2 defects caught, 256 exact permutations, two-sided p 0.0078125, MDE 0.06618, 2 valid and 6 invalid cases, 0 mismatches |
 
 These measurements describe the bundled synthetic fixtures. The trajectory ratio counts message content, canonical argument text and result content. It excludes serialization overhead. The OOD negative controls separately introduce a shared group and a regression confined to the adversarial slice. The reported confidence interval uses sample-level percentile bootstrap resampling.
 

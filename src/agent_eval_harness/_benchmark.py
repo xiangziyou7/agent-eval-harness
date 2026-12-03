@@ -25,7 +25,9 @@ from .budget_guard import (
     VerifierScore,
 )
 from .diff import TrajectoryDiffReport, diff_trajectories
+from .handoff import AgentSpan, HandoffAuditReport, HandoffVerifier
 from .html_report import render_html_report
+from .mcp_fuzzer import FuzzSuiteResult, MCPContractFuzzer
 from .mcp_verifier import (
     ContractReport,
     ContractViolation,
@@ -34,7 +36,14 @@ from .mcp_verifier import (
     verify_invocation,
     verify_tool_specs,
 )
-from .ood_gate import EvalRecord, OODGateConfig, OODGateReport, evaluate_ood_gate
+from .ood_gate import (
+    EvalRecord,
+    OODGateConfig,
+    OODGateReport,
+    PairedSignificanceReport,
+    compute_paired_significance,
+    evaluate_ood_gate,
+)
 from .reliability import ReliabilityGateConfig, ReliabilityReport, TrialRecord, evaluate_reliability
 from .replay import (
     FaultRule,
@@ -600,6 +609,62 @@ def _reliability() -> tuple[dict[str, Any], ReliabilityReport]:
     }, report
 
 
+def _handoffs() -> tuple[
+    dict[str, Any], HandoffAuditReport, PairedSignificanceReport, FuzzSuiteResult
+]:
+    root = AgentSpan(
+        span_id="root", agent_id="planner", status="completed", allowed_delegatees=("worker",)
+    )
+    children = [
+        AgentSpan(
+            span_id=name,
+            agent_id="worker",
+            parent_span_id="root",
+            status="completed",
+            tokens_used=10,
+        )
+        for name in ("read", "review")
+    ]
+    verifier = HandoffVerifier()
+    audit = verifier.verify([*children, root])
+    broken = children[0].model_copy(update={"agent_id": "other", "handoff_returned": False})
+    caught = {d.code for d in verifier.verify([root, broken]).defects}
+    sig = compute_paired_significance([0.0] * 8, [0.125, 0.25] * 4)
+    spec = MCPToolSpec(
+        name="count",
+        input_schema={
+            "properties": {"n": {"type": "integer", "minimum": 0, "maximum": 9}},
+            "required": ["n"],
+            "additionalProperties": False,
+        },
+        output_schema={"type": "integer"},
+    )
+    suite = MCPContractFuzzer(seed=7).fuzz_tool(spec, lambda args: args["n"])
+    return (
+        {
+            "passed": audit.passed
+            and audit.total_tokens == 20
+            and caught == {"unreturned_handoff", "unauthorized_delegation"}
+            and sig.two_sided_p_value == 2 / 256
+            and sig.mde_80_power is not None
+            and suite.passed
+            and suite.invalid_cases_generated >= 6,
+            "spans": audit.total_spans,
+            "depth": audit.max_observed_depth,
+            "caught": len(caught),
+            "permutations": sig.n_permutations,
+            "p_two_sided": sig.two_sided_p_value,
+            "mde": sig.mde_80_power,
+            "valid": suite.valid_cases_generated,
+            "invalid": suite.invalid_cases_generated,
+            "mismatches": suite.contract_mismatches,
+        },
+        audit,
+        sig,
+        suite,
+    )
+
+
 def _suite() -> tuple[dict[str, Any], str]:
     trajectory, audits = _trajectory()
     mcp, contracts = _mcp()
@@ -607,6 +672,7 @@ def _suite() -> tuple[dict[str, Any], str]:
     ood, gate = _ood()
     adapters, converted, diffs = _adapters()
     reliability, trial_report = _reliability()
+    handoffs, delegation, sig, fuzz = _handoffs()
     summary = {
         "reliability": reliability,
         "trajectory": trajectory,
@@ -614,6 +680,7 @@ def _suite() -> tuple[dict[str, Any], str]:
         "resilience": resilience,
         "ood": ood,
         "adapters": adapters,
+        "handoffs": handoffs,
     }
     passed = all(row["passed"] for row in summary.values())
     html = render_html_report(
@@ -624,6 +691,9 @@ def _suite() -> tuple[dict[str, Any], str]:
         repair_report=repairs,
         ood_report=gate,
         reliability_report=trial_report,
+        handoff_report=delegation,
+        significance=sig,
+        fuzz_result=fuzz,
         diff_reports=diffs,
         metadata={"scenarios": summary},
         compaction_chars=(trajectory["original_chars"], trajectory["compact_chars"]),
@@ -645,6 +715,7 @@ def benchmark_table(summary: dict[str, Any]) -> str:
     caught = m["schemas_caught"] + m["invocations_caught"]
     adapters = summary["adapters"]
     rel = summary["reliability"]
+    h = summary["handoffs"]
     at, hat = ("/".join(f"{v:.3f}" for v in rel[key]) for key in ("pass_at_k", "pass_hat_k"))
     return "\n".join(
         [
@@ -682,6 +753,12 @@ def benchmark_table(summary: dict[str, Any]) -> str:
                 f"{rel['caught']}/{rel['schema_traps']} schema traps caught, {rel['false_positives']} false positives, "
                 f"{rel['stream_count']} traces, {rel['plugin_calls']} plugin calls, {rel['stream_violations']} findings, "
                 f"budget rejected {rel['budget_rejected']} |"
+            ),
+            (
+                f"| Multi-agent handoffs, permutation significance and MCP fuzzing | {h['spans']} spans, "
+                f"depth {h['depth']}, {h['caught']}/2 defects caught, {h['permutations']} exact permutations, "
+                f"two-sided p {h['p_two_sided']:.7f}, MDE {h['mde']:.5f}, "
+                f"{h['valid']} valid and {h['invalid']} invalid cases, {h['mismatches']} mismatches |"
             ),
         ]
     )

@@ -7,11 +7,16 @@ from html.parser import HTMLParser
 import pytest
 
 from agent_eval_harness import (
+    AgentSpan,
     EvalRecord,
+    HandoffVerifier,
+    MCPContractFuzzer,
+    MCPToolSchema,
     OODGateConfig,
     ReplayDriver,
     Trajectory,
     Turn,
+    compute_paired_significance,
     diff_trajectories,
     evaluate_ood_gate,
     render_html_report,
@@ -101,6 +106,10 @@ def test_benchmark_report_cli(tmp_path):
     for label in [
         "Offline benchmark / PASS",
         "Multi-trial reliability",
+        "Multi-agent handoff DAG",
+        "Paired permutation significance and MDE",
+        "80% power MDE",
+        "MCP fuzzer coverage",
         "pass@k",
         "pass^k",
         "Pareto quality and latency",
@@ -185,3 +194,24 @@ def test_reliability_cli_report_roundtrip(tmp_path, capsys):
         assert "script" not in page.tags and escape(json.dumps(INJECTION), quote=True) in html
         assert ("FAIL / Trial reliability" in html) == (source == summary)
     assert main(["report", "--reliability", str(rows), "--from-benchmark", "--out", str(dest)]) == 2
+
+
+def test_scenario_seven_panels_escape_inputs_and_bind_all_evidence():
+    audit = HandoffVerifier().verify([AgentSpan(span_id=INJECTION, agent_id="a", status="running")])
+    fuzzer = MCPContractFuzzer()
+    schema = MCPToolSchema(name=INJECTION, input_schema={"properties": {"n": {"type": "integer"}}})
+    sig = compute_paired_significance([1.0], [1.0])
+    kwargs = {"handoff_report": audit, "fuzz_result": fuzzer.fuzz_tool(schema), "significance": sig}
+    html = render_html_report(**kwargs)
+    page = Page(html)
+    assert "script" not in page.tags and "<script>" not in html
+    assert "80% power MDE unavailable for a single pair" in "".join(page.content)
+    assert html == render_html_report(**kwargs)
+    pattern = r"Report SHA-256 <code>([0-9a-f]{64})"
+    digest = re.search(pattern, html)[1]
+    for field, alternate in (
+        ("handoff_report", HandoffVerifier().verify([])),
+        ("fuzz_result", fuzzer.fuzz_tool(schema, max_cases=1)),
+        ("significance", compute_paired_significance([0.0, 0.0], [0.25, 0.5])),
+    ):
+        assert re.search(pattern, render_html_report(**(kwargs | {field: alternate})))[1] != digest
