@@ -1,0 +1,407 @@
+"""Deterministic fixtures shared by the installed CLI and the source-tree runner."""
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from ._core import canonical, sha256, write_text
+from .budget_guard import (
+    BudgetTracker,
+    CircuitOpenError,
+    CircuitState,
+    ExecutionBudget,
+    HalfOpenCircuitBreaker,
+    LoopOscillationError,
+    MonotonicRepairGate,
+    RepairTool,
+    VerifierScore,
+)
+from .mcp_verifier import MCPInvocation, MCPToolSpec, verify_invocation, verify_tool_specs
+from .ood_gate import EvalRecord, evaluate_ood_gate
+from .replay import FaultRule, InjectedFault, RecordingToolProxy, ReplayDriver, ReplayToolProxy
+from .trajectory import (
+    Trajectory,
+    compact_trajectory,
+    from_anthropic_messages,
+    from_openai_messages,
+    verify_trajectory_integrity,
+)
+
+
+def _conversation(i: int, bug: str | None) -> Trajectory:
+    key = f"lookup-{i}"
+    result_id = "unbound" if bug == "ORPHAN_TOOL_RESULT" else key
+    result = "Index entry for a sample document. " * (30 + i)
+    openai = i % 2 == 0
+    turns: list[dict[str, Any]] = [
+        {"role": "system", "content": "Use the local index."},
+        {"role": "user", "content": "Find both document titles."},
+    ]
+    replies: list[dict[str, Any]]
+    if openai:
+        calls = [
+            {
+                "id": k,
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "arguments": "{" if bug == "MALFORMED_TOOL_ARGUMENTS" else canonical({"id": k}),
+                },
+            }
+            for k in [key, key if bug == "DUPLICATE_TOOL_CALL_ID" else key + "-b"]
+        ]
+        turns.append({"role": "assistant", "tool_calls": calls})
+        replies = [
+            {"role": "tool", "tool_call_id": k, "content": result} for k in [result_id, key + "-b"]
+        ]
+    else:
+        turns.append(
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": k, "name": "lookup", "input": {"id": k}}
+                    for k in [key, key + "-b"]
+                ],
+            }
+        )
+        replies = [
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": k, "content": result}],
+            }
+            for k in [result_id, key + "-b"]
+        ]
+    if bug == "MISORDERED_TOOL_RESULT":
+        turns.append({"role": "assistant", "content": "Continuing early."})
+    if bug == "ORPHAN_TOOL_CALL":
+        replies.pop()
+    if bug == "DUPLICATE_TOOL_RESULT":
+        replies.append(replies[0])
+    turns.extend(replies)
+    parse = from_openai_messages if openai else from_anthropic_messages
+    return parse(f"case-{i}", turns)
+
+
+def _trajectory() -> dict[str, Any]:
+    defects = [
+        "DUPLICATE_TOOL_CALL_ID",
+        "ORPHAN_TOOL_CALL",
+        "ORPHAN_TOOL_RESULT",
+        "DUPLICATE_TOOL_RESULT",
+        "MALFORMED_TOOL_ARGUMENTS",
+        "MISORDERED_TOOL_RESULT",
+    ]
+    expected: list[str | None] = [None] * 6 + list(defects)
+    caught = false_positives = preserved = before = after = 0
+    for i, bug in enumerate(expected):
+        t = _conversation(i, bug)
+        audit = verify_trajectory_integrity(t)
+        if bug is not None:
+            caught += int(not audit.passed and bug in {v.code for v in audit.violations})
+        else:
+            false_positives += int(not audit.passed)
+            compact = compact_trajectory(t, max_turns=3, max_chars=320, max_tool_result_chars=100)
+            report = verify_trajectory_integrity(compact)
+            preserved += int(report.passed and report.total_tool_calls == audit.total_tool_calls)
+            before += audit.total_chars
+            after += report.total_chars
+    return {
+        "passed": caught == len(defects)
+        and false_positives == 0
+        and preserved == 6
+        and after < before,
+        "trajectories": len(expected),
+        "defects": len(defects),
+        "caught": caught,
+        "false_positives": false_positives,
+        "valid": expected.count(None),
+        "preserved": preserved,
+        "original_chars": before,
+        "compact_chars": after,
+        "retained_ratio": after / before,
+    }
+
+
+def _mcp() -> dict[str, Any]:
+    props: dict[str, Any] = {
+        "page": {"type": "integer", "minimum": 1, "maximum": 8},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "mode": {"type": "string", "enum": ["full", "brief"]},
+    }
+    schema = {
+        "type": "object",
+        "required": ["page"],
+        "properties": props,
+        "additionalProperties": False,
+    }
+    search = MCPToolSpec(name="search", input_schema=schema)
+    valid = [search]
+    clean: list[tuple[MCPToolSpec, dict[str, Any]]] = []
+    fields: list[tuple[str, str, dict[str, Any], Any]] = [
+        ("fetch", "doc_id", {"type": "string"}, "doc-a"),
+        ("rank", "weights", {"type": "array", "items": {"type": "number"}}, [0.8, 0.2]),
+        ("summarize", "brief", {"type": "boolean", "default": False}, True),
+        ("export", "format", {"type": "string", "enum": ["text", "json"]}, "json"),
+    ]
+    for name, key, definition, value in fields:
+        spec = MCPToolSpec(
+            name=name,
+            input_schema={"type": "object", "required": [key], "properties": {key: definition}},
+        )
+        valid.append(spec)
+        clean.append((spec, {key: value}))
+    traps = [
+        ({"type": "integer", "default": True}, "INVALID_DEFAULT_TYPE"),
+        ({"type": "boolean", "default": ""}, "INVALID_DEFAULT_TYPE"),
+        ({"type": "string", "enum": [False]}, "INVALID_ENUM_VALUE"),
+        ({"type": "object", "required": ["missing"]}, "MISSING_REQUIRED_PROPERTY"),
+        ({"type": "array", "items": {"type": "unknown"}}, "INVALID_SCHEMA_TYPE"),
+    ]
+    bad_specs = 0
+    for i, (prop, code) in enumerate(traps):
+        report = verify_tool_specs(
+            [MCPToolSpec(name=f"trap_{i}", input_schema={"properties": {"v": prop}})]
+        )
+        bad_specs += int(not report.passed and code in {v.code for v in report.violations})
+    bad: list[tuple[dict[str, Any], str | None, str]] = [
+        ({}, None, "MISSING_REQUIRED_ARG"),
+        ({"page": True}, None, "ARG_TYPE_MISMATCH"),
+        ({"page": ""}, None, "ARG_TYPE_MISMATCH"),
+        ({"page": 9}, None, "ARG_OUT_OF_RANGE"),
+        ({"page": 1, "tags": [3]}, None, "ARG_TYPE_MISMATCH"),
+        ({"page": 1, "other": 2}, None, "UNEXPECTED_ARG"),
+        ({"page": 1, "mode": "none"}, None, "ARG_ENUM_MISMATCH"),
+        ({"page": 1}, "Bearer " + "fixture" * 3, "UNREDACTED_SECRET"),
+    ]
+    caught = 0
+    for args, response, expected in bad:
+        issues = verify_invocation(
+            search, MCPInvocation(tool_name=search.name, arguments=args, response_text=response)
+        )
+        caught += int(expected in {v.code for v in issues})
+    valid_report = verify_tool_specs(valid)
+    fp = len({v.tool_name for v in valid_report.violations if v.severity == "error"})
+    fp += sum(
+        bool(verify_invocation(spec, MCPInvocation(tool_name=spec.name, arguments=args)))
+        for spec, args in clean
+    )
+    return {
+        "passed": bad_specs == len(traps) and caught == len(bad) and not fp,
+        "schemas": len(valid) + len(traps),
+        "invalid_schemas": len(traps),
+        "schemas_caught": bad_specs,
+        "invocations": len(clean) + len(bad),
+        "invalid_invocations": len(bad),
+        "invocations_caught": caught,
+        "false_positives": fp,
+    }
+
+
+def _resilience() -> dict[str, Any]:
+    now = [0.0]
+    breaker = HalfOpenCircuitBreaker(failure_threshold=2, cooldown_seconds=4, clock=lambda: now[0])
+    failure_states: list[CircuitState] = []
+
+    def workflow(proxy: RecordingToolProxy | ReplayToolProxy) -> str:
+        output = "index"
+        for name in ("read", "rank", "render"):
+            for attempt in range(3):
+                try:
+                    output = proxy.call(name, {"text": output})
+                    break
+                except (InjectedFault, ConnectionError):
+                    failure_states.append(breaker.state)
+                    if breaker.state == CircuitState.OPEN:
+                        try:
+                            proxy.call(name, {"text": output})
+                        except CircuitOpenError:
+                            pass
+                    if attempt == 2:
+                        raise
+                    now[0] += 4
+        return output
+
+    tape = ReplayDriver.record(
+        "index-workflow",
+        {
+            "read": lambda text: text.upper(),
+            "rank": lambda text: f"[{text}]",
+            "render": lambda text: f"result {text}",
+        },
+        workflow,
+    )
+    faults = (
+        FaultRule(tool_name="read", fault_type="http_5xx"),
+        FaultRule(tool_name="read", fault_type="disconnect", trigger_on_calls=(2,)),
+    )
+    budget = ExecutionBudget(max_steps=6, max_consecutive_identical_calls=4)
+    replay = ReplayDriver.replay(tape, workflow, faults=faults, breaker=breaker, budget=budget)
+    cooldown_blocks = sum(e.status == "circuit_open" for e in replay.events)
+    guard = BudgetTracker(ExecutionBudget(), clock=lambda: now[0])
+    loop = False
+    try:
+        for name in ("read", "rank", "read", "rank"):
+            guard.record_tool_call(name, {})
+    except LoopOscillationError as exc:
+        loop = exc.pattern == "alternating_calls"
+
+    def score(items: list[str]) -> VerifierScore:
+        errors = items.count("broken")
+        return VerifierScore(
+            passed=errors == 0, fatal_errors=0, errors=errors, item_count=len(items)
+        )
+
+    repairs = MonotonicRepairGate.run(
+        ["ok"] * 5 + ["broken"] * 5,
+        [
+            RepairTool("discard", lambda items: items[:1]),
+            RepairTool("restore", lambda items: ["ok"] * len(items)),
+        ],
+        score,
+    )
+    rollback = any(t.reason == "retention_floor" and not t.committed for t in repairs.trace)
+    return {
+        "passed": replay.passed
+        and replay.final_output == "result [INDEX]"
+        and replay.recovered_faults == len(faults)
+        and breaker.state == CircuitState.CLOSED
+        and failure_states == [CircuitState.CLOSED, CircuitState.OPEN]
+        and cooldown_blocks == 1
+        and loop
+        and rollback
+        and repairs.final_score.clean(),
+        "matched_steps": replay.matched_steps,
+        "injected": replay.faults_injected,
+        "recovered": replay.recovered_faults,
+        "breaker": breaker.state.value,
+        "cooldown_blocks": cooldown_blocks,
+        "loop_blocked": loop,
+        "rolled_back": repairs.rolled_back_steps,
+        "committed": repairs.committed_steps,
+    }
+
+
+def _ood() -> dict[str, Any]:
+    base: list[EvalRecord] = []
+    candidate: list[EvalRecord] = []
+    names = ("clean", "ood_noisy", "ood_adversarial")
+    for i in range(60):
+        score = (94 - (i % 3) * 2 - i % 5) / 100
+        gain = (1 + i % 4) / 100
+        row = EvalRecord(
+            sample_id=f"sample-{i:02}",
+            group_id=f"doc-{i // 3}",
+            slice_name=names[i % 3],
+            score=score,
+            passed=score >= 0.9,
+            latency_ms=12 + i % 7,
+            tokens=30 + i % 8,
+        )
+        base.append(row)
+        candidate.append(
+            row.model_copy(update={"score": score + gain, "passed": score + gain >= 0.9})
+        )
+    splits = {"train": [base[0].model_copy(update={"group_id": "reference"})], "test": candidate}
+    report = evaluate_ood_gate(candidate, baseline=base, splits_for_leakage_check=splits)
+    repeat = evaluate_ood_gate(
+        candidate[::-1], baseline=base[::-1], splits_for_leakage_check=splits
+    )
+    leak = evaluate_ood_gate(
+        candidate, baseline=base, splits_for_leakage_check={"train": base[:1], "test": candidate}
+    )
+    tail = [
+        r.model_copy(update={"score": base[i].score - 0.025}) if r.slice_name == names[-1] else r
+        for i, r in enumerate(candidate)
+    ]
+    regression = evaluate_ood_gate(tail, baseline=base)
+    rejected = int(not leak.passed and "group_leakage" in leak.failure_reasons)
+    rejected += int(
+        not regression.passed
+        and "ood_adversarial/slice_regression" in regression.failure_reasons
+        and regression.global_candidate >= 0.90
+    )
+    ci = report.global_delta_ci
+    assert ci is not None
+    return {
+        "passed": report.passed and report == repeat and rejected == 2,
+        "samples": len(candidate),
+        "slices": len(report.slice_results),
+        "baseline": report.global_baseline,
+        "candidate": report.global_candidate,
+        "delta": ci.mean,
+        "lower": ci.lower,
+        "upper": ci.upper,
+        "confidence": ci.confidence,
+        "seed": ci.seed,
+        "resamples": ci.resamples,
+        "manifest_sha256": report.manifest_sha256,
+        "repeat_match": report == repeat,
+        "negative_controls": 2,
+        "rejected": rejected,
+    }
+
+
+def run_suite() -> dict[str, Any]:
+    scenarios: dict[str, Callable[[], dict[str, Any]]] = {
+        "trajectory": _trajectory,
+        "mcp": _mcp,
+        "resilience": _resilience,
+        "ood": _ood,
+    }
+    return {name: run() for name, run in scenarios.items()}
+
+
+def benchmark_table(summary: dict[str, Any]) -> str:
+    t, m, r, o = (summary[k] for k in ("trajectory", "mcp", "resilience", "ood"))
+    defects = m["invalid_schemas"] + m["invalid_invocations"]
+    caught = m["schemas_caught"] + m["invocations_caught"]
+    return "\n".join(
+        [
+            "| Scenario | Observed result |",
+            "|---|---|",
+            (
+                f"| Trajectory | {t['caught']}/{t['defects']} defects ({t['caught'] / t['defects']:.0%}), "
+                f"{t['false_positives']} false positives, {t['preserved']}/{t['valid']} compacted exchanges valid "
+                f"({t['preserved'] / t['valid']:.0%}), {t['compact_chars']}/{t['original_chars']} payload chars retained "
+                f"({t['retained_ratio']:.2%}) |"
+            ),
+            (
+                f"| MCP | {m['schemas']} schemas, {m['invocations']} invocations, {caught}/{defects} traps caught "
+                f"({caught / defects:.0%}), {m['false_positives']} false positives |"
+            ),
+            (
+                f"| Replay and repair | {r['matched_steps']} steps matched, {r['recovered']}/{r['injected']} faults recovered, "
+                f"circuit {r['breaker']}, loop blocked {r['loop_blocked']}, {r['rolled_back']} rolled back, "
+                f"{r['committed']} committed |"
+            ),
+            (
+                f"| OOD | {o['samples']} pairs, {o['slices']} slices, {o['baseline']:.4f} to {o['candidate']:.4f}, "
+                f"delta {o['delta']:+.4f} ({o['confidence']:.0%} CI {o['lower']:+.4f} to {o['upper']:+.4f}), "
+                f"{o['rejected']}/{o['negative_controls']} controls rejected ({o['rejected'] / o['negative_controls']:.0%}) |"
+            ),
+        ]
+    )
+
+
+def benchmark(out_dir: Path, check: bool) -> int:
+    summary = run_suite()
+    digest = sha256(canonical(summary))
+    repeat = sha256(canonical(run_suite())) == digest if check else None
+    passed = all(row["passed"] for row in summary.values()) and repeat is not False
+    result = {
+        "scenarios": summary,
+        "suite_sha256": digest,
+        "repeat_match": repeat,
+        "passed": passed,
+    }
+    md = (
+        "# Offline benchmark\n\n"
+        + benchmark_table(summary)
+        + f"\n\nSuite SHA-256 `{digest}`\n\nOOD manifest SHA-256 `{summary['ood']['manifest_sha256']}`\n"
+    )
+    if check:
+        md += f"\nRepeat SHA-256 deterministic match = {repeat}\n"
+    write_text(out_dir / "summary.json", canonical(result) + "\n")
+    write_text(out_dir / "summary.md", md)
+    print(md, end="")
+    return 0 if passed else 1
