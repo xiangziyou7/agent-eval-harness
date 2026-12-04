@@ -18,6 +18,13 @@ from .calibration import (
     CalibrationInput,
     evaluate_calibration,
 )
+from .contamination import (
+    BenchmarkItem,
+    ContaminationPolicy,
+    ContaminationReport,
+    audit_contamination,
+    verify_contamination_report,
+)
 from .diff import TrajectoryDiffReport, diff_trajectory_pairs
 from .handoff import AgentSpan, HandoffTreeBudget, HandoffVerifier
 from .html_report import render_html_report
@@ -65,6 +72,14 @@ def _parser() -> argparse.ArgumentParser:
     attribute.add_argument("--fail-on-failure", action="store_true")
     attribute.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     attribute.add_argument("--out", type=Path, help="save the canonical JSON batch")
+    contamination = subs.add_parser("check-contamination", help="audit overlap across two splits")
+    contamination.add_argument("--reference", required=True, type=Path, help="JSON array or JSONL")
+    contamination.add_argument("--eval", required=True, type=Path, help="JSON array or JSONL")
+    contamination.add_argument("--policy", type=Path, help="contamination policy JSON")
+    contamination.add_argument("--out", type=Path, help="save the canonical JSON report")
+    contamination.add_argument(
+        "--verify-report", type=Path, help="verify a saved report by recomputation"
+    )
     compact = subs.add_parser("compact", help="retain whole tool exchanges")
     compact.add_argument("file", type=Path)
     compact.add_argument("--out", type=Path, required=True)
@@ -135,6 +150,7 @@ def _parser() -> argparse.ArgumentParser:
     report.add_argument("--calibration", type=Path, help="saved calibration audit JSON")
     report.add_argument("--rubric", type=Path, help="saved rubric evaluation JSON")
     report.add_argument("--power", type=Path, help="saved power plan JSON")
+    report.add_argument("--contamination", type=Path, help="saved contamination report JSON")
     report.add_argument("--from-benchmark", action="store_true")
     otlp = subs.add_parser("import-otlp", help="convert an OTLP trace export")
     otlp.add_argument("otlp_json", type=Path)
@@ -209,6 +225,43 @@ def _records(path: Path) -> list[EvalRecord]:
     return [EvalRecord.model_validate(row) for _, row in jsonl(path)]
 
 
+def _benchmark_items(path: Path) -> list[BenchmarkItem]:
+    if path.suffix.lower() == ".jsonl":
+        return [BenchmarkItem.model_validate_json(canonical(row)) for _, row in jsonl(path)]
+    return TypeAdapter(list[BenchmarkItem]).validate_json(path.read_text(encoding="utf-8-sig"))
+
+
+def _check_contamination(args: argparse.Namespace) -> int:
+    references = _benchmark_items(args.reference)
+    evaluation = _benchmark_items(args.eval)
+    policy = (
+        ContaminationPolicy.model_validate_json(args.policy.read_bytes()) if args.policy else None
+    )
+    if args.verify_report:
+        # Conflicting verdicts under duplicate JSON keys must not collapse to the last one.
+        def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            fields = dict(pairs)
+            if len(fields) != len(pairs):
+                raise ValueError("duplicate field in contamination report")
+            return fields
+
+        raw = json.loads(args.verify_report.read_bytes(), object_pairs_hook=unique_fields)
+        verified, reasons = verify_contamination_report(raw, references, evaluation, policy)
+        if not verified:
+            print("aeh: " + ", ".join(reasons), file=sys.stderr)
+            return 1
+        wire = canonical(raw)
+        status = 0
+    else:
+        report = audit_contamination(references, evaluation, policy)
+        wire = canonical(report.model_dump(mode="json"))
+        status = int(not report.passed)
+    if args.out:
+        write_text(args.out, wire + "\n")
+    print(wire)
+    return status
+
+
 def _diff_files(baseline: Path, candidate: Path) -> tuple[TrajectoryDiffReport, ...]:
     reports = diff_trajectory_pairs(
         load_trajectory_jsonl(baseline), load_trajectory_jsonl(candidate)
@@ -244,6 +297,7 @@ def _write_report(args: argparse.Namespace) -> None:
                 args.calibration,
                 args.rubric,
                 args.power,
+                args.contamination,
             )
         ):
             raise ValueError("--from-benchmark uses the bundled fixtures exclusively")
@@ -262,6 +316,7 @@ def _write_report(args: argparse.Namespace) -> None:
                 args.calibration,
                 args.rubric,
                 args.power,
+                args.contamination,
             )
         ):
             raise ValueError("supply an audit input or --from-benchmark")
@@ -274,6 +329,11 @@ def _write_report(args: argparse.Namespace) -> None:
                 raise ValueError("trajectory file contains no records")
         html = render_html_report(
             trajectory_reports=audits,
+            contamination_report=ContaminationReport.model_validate_json(
+                args.contamination.read_bytes()
+            )
+            if args.contamination
+            else None,
             rubric_report=RubricEvaluationReport.model_validate_json(args.rubric.read_bytes())
             if args.rubric
             else None,
@@ -293,6 +353,8 @@ def _write_report(args: argparse.Namespace) -> None:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.command == "check-contamination":
+        return _check_contamination(args)
     if args.command == "export-schemas":
         for path in write_schema_bundle(args.out_dir):
             print(path.name)

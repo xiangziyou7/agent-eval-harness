@@ -1,4 +1,4 @@
-# Agent evaluation harness v1.3.0
+# Agent evaluation harness v1.4.0
 
 The CLI, Python API and composite action use the same offline evaluators. Python 3.11+ and Pydantic 2.7+ (within major version 2) provide the runtime. The benchmark constructs its evidence locally.
 
@@ -17,9 +17,10 @@ The CLI, Python API and composite action use the same offline evaluators. Python
 | `rubric` | Normalize each criterion on its declared scale, apply weights, then check vetoes. Match judges by item and evaluator ID. | Per-rating decisions, pair counts and judge agreement |
 | `power` | Plan equal-sized arms under a declared effect and covariance. Use pilot scores to estimate achievable power at existing arm sizes. | Sample size, achieved power, detectable effect and assumptions |
 | `attribution` | Link normalized calls, results and retries by occurrence. Resolve recovered attempts before scoring the remaining evidence. | Attribution report and corpus summary |
-| `schemas`, `html_report` | Export 13 Draft 2020-12 schemas. The index hashes the exact UTF-8 bytes including the final LF. HTML escapes evidence and embeds its SVGs. | Versioned schema bundle and standalone HTML |
+| `contamination` | Compare each evaluation item with the reference split. Each evaluation ID belongs to exactly one of the clean and contaminated sets. | Matched IDs, overlap evidence, pass rates, gate result and policy/report digests |
+| `schemas`, `html_report` | Export 16 Draft 2020-12 schemas. The index hashes the exact UTF-8 bytes including the final LF. HTML escapes evidence and embeds its SVGs. | Versioned schema bundle and standalone HTML |
 
-The eight v1.0.0 artifacts and the v1.1.0 calibration artifact carry schema version `1.0.0`. Power planning and rubric evaluation use `1.2.0`. The two attribution schemas use `1.3.0`. The bundle index uses format `1.0.0`.
+The eight v1.0.0 artifacts and the v1.1.0 calibration artifact carry schema version `1.0.0`. Power planning and rubric evaluation use `1.2.0`. The two attribution schemas use `1.3.0`. Benchmark items, contamination policies and contamination reports use `1.4.0`. The bundle index uses format `1.0.0`.
 
 An OTLP import retains nanosecond timestamps in span metadata and computes latency from their integer difference. Resource-level agent identity provides a fallback for spans. Prompts appear at span start and completions at span end. Sorted event times and span IDs provide reproducible ordering. A tool call and its recorded output form one exchange at the tool start, including when tools overlap. A missing output leaves an open call for the integrity audit. When a batch contains multiple trace IDs, the adapter emits each trace contiguously and prefixes span, parent and call IDs with the trace ID and a slash. Span metadata retains the source IDs. A single-trace batch keeps the original IDs.
 
@@ -30,6 +31,14 @@ An OTLP import retains nanosecond timestamps in span metadata and computes laten
 `--failure-turn` supplies an inclusive zero-based cutoff for every trace. With a custom healthy-prefix predicate, `locate_minimal_counterfactual_prefix` first checks the full trajectory. For a failing trace it bisects prefix lengths, then audits additional samples. On long traces, `monotonic_verified` describes the observed samples. A conflicting sample triggers a scan from the beginning to locate the earliest failure.
 
 Best-of-2 TEX verification crossed two candidate implementations with two adversarial suites. Each suite exercised both candidates, and the frozen hybrid passed the combined 163 cases. Scenario 12 exercises those behaviors at the release boundary with malformed arguments, guard denials, recovery on a different tool from the fatal error, identical and varying retries, both prefix search paths and a repeatable summary digest.
+
+## Cross-split contamination
+
+The audit compares item IDs, group IDs, normalized prompt digests, token n-grams, contiguous token spans and ordered tool n-grams. Prompt normalization applies Unicode NFKC, removes format characters, folds case and collapses whitespace. A suffix automaton indexes each reference's tokens for longest-span lookup. Containment divides the number of shared distinct n-grams by the number of distinct evaluation n-grams. This detects a short excerpt embedded in a longer reference. When both items have normalized prompt text, tool names use the same normalization. If either is a standalone tool trace, its pair is compared using case-sensitive tool identifiers. Each tool name occupies one position in the sequence.
+
+Pass rates use only known outcomes. Inflation in percentage points is the difference between the raw and clean pass rates multiplied by 100. If either rate is unavailable, inflation is null and only the fraction limit applies. Equality passes both limits. Report verification validates the supplied evidence and compares its complete canonical JSON with the audit recomputed from the two splits and policy. In verification mode a match exits 0 and a report mismatch exits 1.
+
+Scenarios 13 and 14 exercise an independent split and a Unicode-obfuscated excerpt with tool and group leakage. In the latter, removing the leaked success drops the pass rate from 50% to 0%, triggering the inflation gate. The benchmark also changes the saved verdict, recomputes its digest and checks that verification rejects it.
 
 ## Exit-code contract
 

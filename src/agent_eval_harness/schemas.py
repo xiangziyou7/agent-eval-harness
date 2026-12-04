@@ -7,6 +7,7 @@ from typing import Any
 from ._core import Model, canonical, sha256, write_text
 from .attribution import AttributionReport, CorpusAttributionSummary
 from .calibration import CalibrationAuditReport
+from .contamination import BenchmarkItem, ContaminationPolicy, ContaminationReport
 from .handoff import HandoffAuditReport
 from .mcp_fuzzer import FuzzSuiteResult
 from .mcp_verifier import MCPAuditReport
@@ -20,7 +21,10 @@ from .trajectory import TrajectoryAuditReport
 SCHEMA_VERSION = "1.0.0"
 _MODELS: dict[str, type[Model]] = {
     "AttributionReport": AttributionReport,
+    "BenchmarkItem": BenchmarkItem,
     "CalibrationAuditReport": CalibrationAuditReport,
+    "ContaminationPolicy": ContaminationPolicy,
+    "ContaminationReport": ContaminationReport,
     "CorpusAttributionSummary": CorpusAttributionSummary,
     "EvalRunSnapshot": EvalRunSnapshot,
     "FuzzSuiteResult": FuzzSuiteResult,
@@ -34,6 +38,9 @@ _MODELS: dict[str, type[Model]] = {
     "TrendReport": TrendReport,
 }
 _SCHEMA_VERSIONS = {
+    BenchmarkItem: "1.4.0",
+    ContaminationPolicy: "1.4.0",
+    ContaminationReport: "1.4.0",
     AttributionReport: "1.3.0",
     CorpusAttributionSummary: "1.3.0",
     PowerPlanReport: "1.2.0",

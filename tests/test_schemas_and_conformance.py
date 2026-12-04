@@ -13,6 +13,9 @@ from agent_eval_harness.cli import _parser, main
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = {
+    "BenchmarkItem",
+    "ContaminationPolicy",
+    "ContaminationReport",
     "AttributionReport",
     "CorpusAttributionSummary",
     "PowerPlanReport",
@@ -55,7 +58,11 @@ def artifacts(tmp_path):
     attribution = aeh.attribute_trajectory_failure(
         aeh.Trajectory(trajectory_id="otlp", turns=tuple(turns))
     )
+    item = aeh.BenchmarkItem(item_id="sample", prompt_text="Read the index")
     return {
+        "BenchmarkItem": item,
+        "ContaminationPolicy": aeh.ContaminationPolicy(),
+        "ContaminationReport": aeh.audit_contamination([item], [item]),
         "AttributionReport": attribution,
         "CorpusAttributionSummary": aeh.summarize_failure_attributions([attribution]),
         "PowerPlanReport": _power_plan()[1],
@@ -82,7 +89,9 @@ def test_schema_validates_real_record_and_rejects_corruption(name, artifacts):
     schemas = aeh.export_artifact_schemas()
     assert list(schemas) == sorted(NAMES)
     schema = schemas[name]
-    if name in ("AttributionReport", "CorpusAttributionSummary"):
+    if name in ("BenchmarkItem", "ContaminationPolicy", "ContaminationReport"):
+        assert schema["x-aeh-schema-version"] == "1.4.0"
+    elif name in ("AttributionReport", "CorpusAttributionSummary"):
         assert schema["x-aeh-schema-version"] == "1.3.0"
     elif name in ("PowerPlanReport", "RubricEvaluationReport"):
         assert schema["x-aeh-schema-version"] == "1.2.0"
@@ -93,8 +102,11 @@ def test_schema_validates_real_record_and_rejects_corruption(name, artifacts):
     record = json.loads(artifacts[name].model_dump_json())
     validator.validate(record)
     assert not validator.is_valid(record | {"unknown_field": 0})
-    record.pop(schema["required"][0])
-    assert not validator.is_valid(record)
+    if name == "ContaminationPolicy":
+        assert validator.is_valid({}) and not validator.is_valid({"ngram_size": 0})
+    else:
+        record.pop(schema["required"][0])
+        assert not validator.is_valid(record)
 
 
 def test_bundle_checksums_and_canonical_files(tmp_path):
@@ -114,6 +126,7 @@ def test_bundle_checksums_and_canonical_files(tmp_path):
 # Each row specifies literal arguments, process status and an observable output token.
 # File-producing commands have success and input/output errors. Only gates return 1.
 CASES = [
+    ("check-contamination --reference corpus --eval corpus", 1, '"passed":false'),
     ("attribute trace --json", 0, '"failed_trajectories":0'),
     ("attribute stray --fail-on-failure", 1, "1/1 trajectories failed"),
     ("attribute broken", 2, "line 1"),
@@ -177,6 +190,7 @@ def test_golden_cli(args, code, token, tmp_path, monkeypatch, capsys):
     rows = {"sample_id": "s", "group_id": "g", "slice_name": "test", "passed": True, "score": 1}
     trial = {"task_id": "s", "trial_index": 0, "slice_name": "test", "passed": False}
     fixtures = {
+        "corpus": [{"item_id": "a", "prompt_text": "Hello"}],
         "rubric": {
             "id": "r",
             "version": "1",

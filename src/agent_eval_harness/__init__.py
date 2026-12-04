@@ -48,6 +48,17 @@ from .calibration import (
     fleiss_kappa,
     krippendorffs_alpha,
 )
+from .contamination import (
+    BenchmarkItem,
+    ContaminationKind,
+    ContaminationMatch,
+    ContaminationPolicy,
+    ContaminationReport,
+    audit_contamination,
+    normalize_text,
+    tokenize_canonical,
+    verify_contamination_report,
+)
 from .diff import (
     DivergenceKind,
     StepDivergence,
@@ -161,13 +172,14 @@ from .trajectory import (
     verify_trajectory_integrity,
 )
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 __all__ = [
     "SCHEMA_VERSION",
     "AgentSpan",
     "AttributionCategory",
     "AttributionReport",
+    "BenchmarkItem",
     "BootstrapCI",
     "BudgetExceededError",
     "BudgetSnapshot",
@@ -181,6 +193,10 @@ __all__ = [
     "CircuitOpenError",
     "CircuitState",
     "ConfidenceCalibration",
+    "ContaminationKind",
+    "ContaminationMatch",
+    "ContaminationPolicy",
+    "ContaminationReport",
     "ContractReport",
     "ContractViolation",
     "CorpusAttributionSummary",
@@ -264,6 +280,7 @@ __all__ = [
     "VerifierScore",
     "__version__",
     "attribute_trajectory_failure",
+    "audit_contamination",
     "audit_pairwise_bias",
     "check_group_leakage",
     "cohens_kappa",
@@ -293,13 +310,16 @@ __all__ = [
     "load_trajectory_jsonl",
     "load_trial_records_jsonl",
     "locate_minimal_counterfactual_prefix",
+    "normalize_text",
     "plan_eval_sample_size",
     "render_html_report",
     "render_markdown_report",
     "stream_audit_jsonl",
     "summarize_failure_attributions",
+    "tokenize_canonical",
     "unbiased_pass_at_k",
     "unbiased_pass_hat_k",
+    "verify_contamination_report",
     "verify_invocation",
     "verify_tool_specs",
     "verify_trajectory_integrity",

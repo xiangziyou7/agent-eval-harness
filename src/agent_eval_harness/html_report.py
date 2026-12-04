@@ -8,6 +8,7 @@ from typing import Any
 from ._core import canonical, sha256
 from .budget_guard import RepairGateReport
 from .calibration import CalibrationAuditReport
+from .contamination import ContaminationReport
 from .diff import TrajectoryDiffReport
 from .handoff import HandoffAuditReport
 from .mcp_fuzzer import FuzzSuiteResult
@@ -243,6 +244,7 @@ def render_html_report(
     ood_report: OODGateReport | None = None,
     reliability_report: ReliabilityReport | None = None,
     calibration_report: CalibrationAuditReport | None = None,
+    contamination_report: ContaminationReport | None = None,
     rubric_report: RubricEvaluationReport | None = None,
     power_report: PowerPlanReport | None = None,
     handoff_report: HandoffAuditReport | None = None,
@@ -257,6 +259,10 @@ def render_html_report(
 ) -> str:
     """Fingerprint the title and displayed evidence, including optional before/after char totals."""
     checks: list[tuple[str, bool, Any]] = []
+    if contamination_report is not None:
+        checks.append(
+            ("Split contamination", contamination_report.passed, contamination_report.model_dump())
+        )
     if rubric_report is not None:
         checks.append(("Rubric ratings", rubric_report.passed, rubric_report.model_dump()))
     if calibration_report is not None:
@@ -338,6 +344,15 @@ def render_html_report(
                     "Ratings with a veto": sum(bool(r.veto_failures) for r in results),
                 },
             )
+        )
+    if contamination_report is not None:
+        inflation = contamination_report.contamination_inflation_pp
+        change = "unavailable" if inflation is None else f"{inflation:+.2f} pp"
+        sections.append(
+            "<section><h2>Evaluation split contamination</h2>"
+            f"<p>{_badge(contamination_report.passed)} "
+            f"{len(contamination_report.contaminated_eval_ids)} of {contamination_report.eval_count} "
+            f"evaluation items flagged. Pass-rate inflation: {change}.</p></section>"
         )
     if power_report is not None:
         rows = []

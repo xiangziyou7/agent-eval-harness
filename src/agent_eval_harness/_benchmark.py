@@ -37,6 +37,13 @@ from .calibration import (
     PairwiseJudgment,
     evaluate_calibration,
 )
+from .contamination import (
+    BenchmarkItem,
+    ContaminationPolicy,
+    ContaminationReport,
+    audit_contamination,
+    verify_contamination_report,
+)
 from .diff import TrajectoryDiffReport, diff_trajectories
 from .handoff import AgentSpan, HandoffAuditReport, HandoffVerifier
 from .html_report import render_html_report
@@ -773,7 +780,7 @@ def _otlp() -> dict[str, Any]:
         and healthy.passed
         and healthy.total_runs == 6
         and observed_scores == scores
-        and len(checksums) == 13
+        and len(checksums) == 16
         and same
         and verified,
         "spans": len(spans),
@@ -990,6 +997,76 @@ def _failure_attribution() -> dict[str, Any]:
     }
 
 
+def _contamination() -> tuple[dict[str, Any], dict[str, Any], ContaminationReport]:
+    reference = [
+        BenchmarkItem(
+            item_id="manual",
+            group_id="indexing",
+            prompt_text="To begin list all eight entries in the reference index then stop",
+            tool_sequence=("open", "read", "close"),
+        )
+    ]
+    evaluation = [
+        BenchmarkItem(
+            item_id="independent",
+            group_id="storage",
+            prompt_text="Estimate disk capacity",
+            passed=False,
+        )
+    ]
+    clean = audit_contamination(reference, evaluation)
+    verified, _ = verify_contamination_report(clean, reference, evaluation)
+    clean_result = {
+        "passed": clean.passed
+        and clean.clean_eval_ids == ("independent",)
+        and not clean.matches
+        and verified,
+        "contaminated": len(clean.contaminated_eval_ids),
+        "evaluated": clean.eval_count,
+        "verified": verified,
+    }
+
+    evaluation.append(
+        BenchmarkItem(
+            item_id="excerpt",
+            group_id="indexing",
+            prompt_text="ＬＩＳＴ all eight entries in the refer\u200bence index",
+            tool_sequence=("OPEN", "ＲＥＡＤ", "Close"),
+            passed=True,
+        )
+    )
+    # The fraction is exactly at its limit. Only the inflation threshold should trip.
+    policy = ContaminationPolicy(max_contaminated_fraction=0.5, max_allowed_inflation_pp=49.0)
+    report = audit_contamination(reference, evaluation, policy)
+    evidence = {match.kind: match.score for match in report.matches}
+    verified, _ = verify_contamination_report(report, reference, evaluation, policy)
+    forged = report.model_dump(mode="json", exclude={"report_sha256"})
+    forged["passed"] = True
+    forged["report_sha256"] = sha256(canonical(forged))
+    accepted_forgery, _ = verify_contamination_report(forged, reference, evaluation, policy)
+    leaked_result = {
+        "passed": not report.passed
+        and report.contaminated_eval_ids == ("excerpt",)
+        and report.contaminated_fraction == policy.max_contaminated_fraction
+        and report.contamination_inflation_pp == 50.0
+        and evidence
+        == {
+            "GROUP_LEAKAGE": 1.0,
+            "NGRAM_CONTAINMENT_LEAK": 1.0,
+            "TOOL_SEQUENCE_LEAK": 1.0,
+            "VERBATIM_SPAN_LEAK": 1.0,
+        }
+        and verified
+        and not accepted_forgery,
+        "scores": evidence,
+        "inflation_pp": report.contamination_inflation_pp,
+        "gate_passed": report.passed,
+        "verified": verified,
+        "forgery_rejected": not accepted_forgery,
+    }
+    return clean_result, leaked_result, report
+
+
 def _suite() -> tuple[dict[str, Any], str]:
     trajectory, audits = _trajectory()
     mcp, contracts = _mcp()
@@ -1001,6 +1078,7 @@ def _suite() -> tuple[dict[str, Any], str]:
     calibration, judge_report = _calibration()
     rubric, rubric_report = _rubric()
     power, power_report = _power_plan()
+    clean_split, leaked_split, contamination_report = _contamination()
     summary = {
         "reliability": reliability,
         "trajectory": trajectory,
@@ -1014,6 +1092,8 @@ def _suite() -> tuple[dict[str, Any], str]:
         "rubric_veto_and_agreement": rubric,
         "eval_gate_power_planning": power,
         "failure_attribution": _failure_attribution(),
+        "contamination_clean": clean_split,
+        "contamination_leakage": leaked_split,
     }
     passed = all(row["passed"] for row in summary.values())
     html = render_html_report(
@@ -1025,6 +1105,7 @@ def _suite() -> tuple[dict[str, Any], str]:
         ood_report=gate,
         reliability_report=trial_report,
         calibration_report=judge_report,
+        contamination_report=contamination_report,
         rubric_report=rubric_report,
         power_report=power_report,
         handoff_report=delegation,
@@ -1064,6 +1145,7 @@ def benchmark_table(summary: dict[str, Any]) -> str:
     rubric = summary["rubric_veto_and_agreement"]
     power = summary["eval_gate_power_planning"]
     attribution = summary["failure_attribution"]
+    clean, leaked = summary["contamination_clean"], summary["contamination_leakage"]
     at, hat = ("/".join(f"{v:.3f}" for v in rel[key]) for key in ("pass_at_k", "pass_hat_k"))
     return "\n".join(
         [
@@ -1134,6 +1216,15 @@ def benchmark_table(summary: dict[str, Any]) -> str:
                 f"{attribution['prefix_turns']} turns, relapse repair at turn "
                 f"{attribution['relapse_prefix']['repair_turn_index']}, "
                 f"repeat summary SHA-256 match {attribution['repeat_match']} |"
+            ),
+            (
+                f"| Clean evaluation split | {clean['contaminated']}/{clean['evaluated']} contaminated, "
+                f"report verified {clean['verified']} |"
+            ),
+            (
+                f"| Cross-split contamination | {len(leaked['scores'])} overlap kinds, "
+                f"inflation {leaked['inflation_pp']:.1f} pp, gate passed {leaked['gate_passed']}, "
+                f"forged report rejected {leaked['forgery_rejected']} |"
             ),
         ]
     )

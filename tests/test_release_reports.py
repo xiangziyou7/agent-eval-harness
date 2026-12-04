@@ -25,7 +25,7 @@ FROZEN = {
 def test_release_schemas_from_cli_reports(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     paths = write_schema_bundle(Path("schemas"))
-    assert len(paths) == 14
+    assert len(paths) == 17
     for name, digest in FROZEN.items():
         assert (
             hashlib.sha256(Path(f"schemas/{name}.schema.json").read_bytes()).hexdigest() == digest

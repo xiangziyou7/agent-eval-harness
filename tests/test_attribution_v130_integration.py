@@ -33,7 +33,7 @@ def jsonl_file(tmp_path, rows):
 
 
 def test_release_exports():
-    assert aeh.__version__ == "1.3.0"
+    assert aeh.__version__ == "1.4.0"
     for name in (
         "AttributionCategory",
         "CausalRelation",
@@ -157,7 +157,9 @@ def test_cli_reports_round_trip_through_published_schemas(tmp_path, capsys):
     exported = aeh.export_artifact_schemas()
     paths = aeh.write_schema_bundle(tmp_path / "schemas")
     checksums = json.loads(paths[-1].read_bytes())["checksums"]
-    assert len(exported) == len(checksums) == 13
+    assert len(exported) == len(checksums) == 16
+    for name in ("BenchmarkItem", "ContaminationPolicy", "ContaminationReport"):
+        checksums.pop(f"{name}.schema.json")
     for model, records in [
         (aeh.AttributionReport, batch["reports"]),
         (aeh.CorpusAttributionSummary, [batch["summary"]]),
@@ -191,7 +193,7 @@ def test_benchmark_failure_attribution(tmp_path, capsys):
     for name in ("summary.json", "summary.md"):
         assert (direct / name).read_bytes() == (cli / name).read_bytes()
     suite = json.loads((cli / "summary.json").read_bytes())
-    assert suite["repeat_match"] and len(suite["scenarios"]) == 12
+    assert suite["repeat_match"] and len(suite["scenarios"]) == 14
     scenario = suite["scenarios"]["failure_attribution"]
     assert scenario["passed"] and scenario["repeat_match"]
     assert scenario["downstream_cascade"] and scenario["recovered_history_pruned"]

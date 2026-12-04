@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.0
+
+- Audit reference and evaluation splits with `aeh check-contamination`. Reports identify leaked items and quantify the change in pass rate after removing them.
+- Recompute a saved report with `--verify-report`, including reports from failed gates. The two frozen TEX #10 suites cover 359 cases.
+- Export 16 Draft 2020-12 schemas. The three additions describe benchmark items, contamination policies and contamination reports. Two new benchmark scenarios bring the total to 14 and cover a clean split, an inflation gate and a forged report.
+
 ## v1.3.0
 
 - Locate the root cause of a failed trajectory and quantify the turns and tokens spent after it. Run `aeh attribute trace.jsonl --json` for per-trace evidence and a corpus summary. Add `--fail-on-failure` to gate on the result.

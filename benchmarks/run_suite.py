@@ -1,4 +1,4 @@
-"""Run all 12 CLI benchmark scenarios with the package installed or PYTHONPATH=src."""
+"""Run all 14 CLI benchmark scenarios with the package installed or PYTHONPATH=src."""
 
 import sys
 
