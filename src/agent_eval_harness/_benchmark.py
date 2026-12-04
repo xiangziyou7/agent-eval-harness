@@ -14,6 +14,11 @@ from .adapters import (
     from_mcp_jsonrpc_log,
     from_openai_responses,
 )
+from .attribution import (
+    attribute_trajectory_failure,
+    locate_minimal_counterfactual_prefix,
+    summarize_failure_attributions,
+)
 from .budget_guard import (
     BudgetTracker,
     CircuitOpenError,
@@ -76,8 +81,11 @@ from .schemas import write_schema_bundle
 from .streaming import RuleRegistry, stream_audit_jsonl
 from .trajectory import (
     IntegrityViolation,
+    ToolCall,
+    ToolResult,
     Trajectory,
     TrajectoryAuditReport,
+    Turn,
     compact_trajectory,
     from_anthropic_messages,
     from_openai_messages,
@@ -765,7 +773,7 @@ def _otlp() -> dict[str, Any]:
         and healthy.passed
         and healthy.total_runs == 6
         and observed_scores == scores
-        and len(checksums) == 11
+        and len(checksums) == 13
         and same
         and verified,
         "spans": len(spans),
@@ -908,6 +916,80 @@ def _power_plan() -> tuple[dict[str, Any], PowerPlanReport]:
     }, paired
 
 
+def _failure_attribution() -> dict[str, Any]:
+    def exchange(
+        call_id: str, tool: str, key: str, error: str | None, *, malformed: bool = False
+    ) -> tuple[Turn, Turn]:
+        call = ToolCall(
+            call_id=call_id, name=tool, arguments={"key": key}, malformed_arguments=malformed
+        )
+        result = ToolResult(call_id=call_id, content=error or "ok", is_error=error is not None)
+        return Turn(role="assistant", tool_calls=(call,)), Turn(role="tool", tool_results=(result,))
+
+    recovered = (*exchange("r1", "read", "a", "stale"), *exchange("r2", "read", "a", None))
+    cases: dict[str, tuple[Turn, ...]] = {
+        "malformed": exchange("m", "read", "", "invalid argument", malformed=True),
+        "denied": exchange("d", "save", "a", "blocked by guard"),
+        "recovered_then_fatal": (*recovered, *exchange("s", "save", "stale", "disk full")),
+        "recovered": recovered,
+        "identical_retries": tuple(
+            turn for i in range(3) for turn in exchange(str(i), "read", "a", "timeout")
+        ),
+        "varying_retries": tuple(
+            turn for i in range(3) for turn in exchange(str(i), "read", str(i), "timeout")
+        ),
+    }
+    reports = {
+        name: attribute_trajectory_failure(Trajectory(trajectory_id=name, turns=turns))
+        for name, turns in cases.items()
+    }
+    roots = {name: [r.root_cause_turn, r.root_cause_category] for name, r in reports.items()}
+    expected = {
+        "malformed": [0, "malformed_tool_args"],
+        "denied": [1, "policy_or_guard_block"],
+        "recovered_then_fatal": [5, "tool_execution_error"],
+        "recovered": [None, None],
+        "identical_retries": [0, "repeated_error_loop"],
+        "varying_retries": [0, "retry_exhaustion"],
+    }
+    malformed = reports["malformed"]
+    cascade = any(
+        b.turn_index == 1 and b.category == "downstream_cascade" for b in malformed.blames
+    )
+    fatal = reports["recovered_then_fatal"]
+    pruned = all(b.turn_index >= 4 for b in fatal.blames) and all(
+        e.source_turn >= 4 for e in fatal.causal_edges
+    )
+    trace = Trajectory(trajectory_id="prefix", turns=(Turn(role="user"),) * 64)
+    boundary = locate_minimal_counterfactual_prefix(trace, predicate=lambda t: len(t.turns) < 38)
+    relapse = locate_minimal_counterfactual_prefix(
+        trace, predicate=lambda t: len(t.turns) < 38 and len(t.turns) != 16
+    )
+    batch = list(reports.values())
+    summary = summarize_failure_attributions(batch)
+    repeat = summary.summary_sha256 == summarize_failure_attributions(batch[::-1]).summary_sha256
+    return {
+        "passed": roots == expected
+        and cascade
+        and pruned
+        and repeat
+        and summary.failed_trajectories == 5
+        and boundary.repair_turn_index == 37
+        and boundary.monotonic_verified
+        and 0 < boundary.search_probes <= 9
+        and relapse.repair_turn_index == 15
+        and not relapse.monotonic_verified,
+        "roots": roots,
+        "downstream_cascade": cascade,
+        "recovered_history_pruned": pruned,
+        "prefix_turns": len(trace.turns),
+        "monotonic_prefix": boundary.model_dump(),
+        "relapse_prefix": relapse.model_dump(),
+        "summary": summary.model_dump(),
+        "repeat_match": repeat,
+    }
+
+
 def _suite() -> tuple[dict[str, Any], str]:
     trajectory, audits = _trajectory()
     mcp, contracts = _mcp()
@@ -931,6 +1013,7 @@ def _suite() -> tuple[dict[str, Any], str]:
         "calibration": calibration,
         "rubric_veto_and_agreement": rubric,
         "eval_gate_power_planning": power,
+        "failure_attribution": _failure_attribution(),
     }
     passed = all(row["passed"] for row in summary.values())
     html = render_html_report(
@@ -980,6 +1063,7 @@ def benchmark_table(summary: dict[str, Any]) -> str:
     judge = summary["calibration"]
     rubric = summary["rubric_veto_and_agreement"]
     power = summary["eval_gate_power_planning"]
+    attribution = summary["failure_attribution"]
     at, hat = ("/".join(f"{v:.3f}" for v in rel[key]) for key in ("pass_at_k", "pass_hat_k"))
     return "\n".join(
         [
@@ -1042,6 +1126,14 @@ def benchmark_table(summary: dict[str, Any]) -> str:
             (
                 f"| Eval gate power planning | {power['independent_n']} independent samples per arm, "
                 f"{power['paired_n']} matched pairs, pilot underpowered {power['pilot_underpowered']} |"
+            ),
+            (
+                f"| Failure attribution | {attribution['summary']['failed_trajectories']}/"
+                f"{attribution['summary']['total_trajectories']} failed, "
+                f"{attribution['monotonic_prefix']['search_probes']} probes for "
+                f"{attribution['prefix_turns']} turns, relapse repair at turn "
+                f"{attribution['relapse_prefix']['repair_turn_index']}, "
+                f"repeat summary SHA-256 match {attribution['repeat_match']} |"
             ),
         ]
     )

@@ -6,6 +6,18 @@ from .adapters import (
     from_mcp_jsonrpc_log,
     from_openai_responses,
 )
+from .attribution import (
+    AttributionCategory,
+    AttributionReport,
+    CausalEdge,
+    CausalRelation,
+    CorpusAttributionSummary,
+    CounterfactualPrefix,
+    TurnBlame,
+    attribute_trajectory_failure,
+    locate_minimal_counterfactual_prefix,
+    summarize_failure_attributions,
+)
 from .budget_guard import (
     BudgetExceededError,
     BudgetSnapshot,
@@ -149,11 +161,13 @@ from .trajectory import (
     verify_trajectory_integrity,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "SCHEMA_VERSION",
     "AgentSpan",
+    "AttributionCategory",
+    "AttributionReport",
     "BootstrapCI",
     "BudgetExceededError",
     "BudgetSnapshot",
@@ -162,11 +176,15 @@ __all__ = [
     "CalibrationBin",
     "CalibrationGateConfig",
     "CalibrationInput",
+    "CausalEdge",
+    "CausalRelation",
     "CircuitOpenError",
     "CircuitState",
     "ConfidenceCalibration",
     "ContractReport",
     "ContractViolation",
+    "CorpusAttributionSummary",
+    "CounterfactualPrefix",
     "CriterionAgreement",
     "DivergenceKind",
     "EvalRecord",
@@ -242,8 +260,10 @@ __all__ = [
     "TrendReport",
     "TrialRecord",
     "Turn",
+    "TurnBlame",
     "VerifierScore",
     "__version__",
+    "attribute_trajectory_failure",
     "audit_pairwise_bias",
     "check_group_leakage",
     "cohens_kappa",
@@ -272,10 +292,12 @@ __all__ = [
     "krippendorffs_alpha",
     "load_trajectory_jsonl",
     "load_trial_records_jsonl",
+    "locate_minimal_counterfactual_prefix",
     "plan_eval_sample_size",
     "render_html_report",
     "render_markdown_report",
     "stream_audit_jsonl",
+    "summarize_failure_attributions",
     "unbiased_pass_at_k",
     "unbiased_pass_hat_k",
     "verify_invocation",

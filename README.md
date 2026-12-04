@@ -1,4 +1,4 @@
-# agent-eval-harness v1.2.0
+# agent-eval-harness v1.3.0
 
 [简体中文](README_zh.md)
 
@@ -95,6 +95,20 @@ A tape stores canonical arguments, their SHA-256 and recorded text outcomes in s
 
 Pass an `ExecutionBudget` or a `BudgetTracker` to replay to limit attempts. Token and cost limits use caller-supplied usage in the tracker. Wall-time checks run at admission. A circuit breaker tracks the calls routed through that instance. `with breaker.probe()` accounts for success, exceptions and cancellation. For repairs, supply deterministic `RepairTool` functions and a verifier to `MonotonicRepairGate.run`. Tools receive isolated state copies. The report records retention failures, rank comparisons and the final committed state.
 
+## v1.3.0 trajectory root-cause attribution and counterfactual prefix localization
+
+```sh
+aeh attribute trace.jsonl
+aeh attribute trace.jsonl --loop-threshold 3 --out attribution.json --fail-on-failure
+aeh attribute trace.jsonl --failure-turn 7 --json
+```
+
+Use `aeh attribute` to find which tool call or result first explains an unresolved failure. The report includes its zero-based turn index, category, downstream evidence, and the turns and tokens spent after the root cause. A successful retry can clear an earlier error. Three identical failing calls to one tool qualify as a repeated error loop by default. Failing attempts with different arguments can reach retry exhaustion. Set `--loop-threshold` to 2 or more to change that boundary.
+
+`--failure-turn` examines each trace through the given index, inclusive. Both `--json` and `--out` emit canonical JSON with a corpus summary and reports in input order. An empty JSONL yields zero reports. The default output counts failed and total trajectories. With `--fail-on-failure`, any failed trajectory returns 1. Invalid input returns 2.
+
+In Python, `locate_minimal_counterfactual_prefix(trace, predicate=healthy)` tests shorter prefixes to find the first failing turn. Scenario 12 of the offline benchmark exercises the binary search and its fallback after an observed recovery. The two new attribution artifacts bring the bundle to 13 Draft 2020-12 schemas. The engine went through Best-of-2 TEX verification, with both candidates evaluated against both adversarial suites in a 2x2 matrix. The frozen hybrid passed all 163 combined cases.
+
 ## v1.2.0 rubric scoring and sample size planning
 
 Save this rubric as `rubric.json`. Each criterion has a raw scoring range and a positive weight. Veto thresholds use the raw scale.
@@ -160,7 +174,7 @@ aeh trend runs.jsonl --window 5 --max-score-drop 0.02 --json
 aeh export-schemas --out-dir contracts
 ```
 
-Import a resource/scope OTLP JSON export to check agent delegation and tool exchanges together. Append an `EvalRunSnapshot` for each completed evaluation with `EvalRunRegistry(path).append(snapshot)`. The trend gate compares the latest score, cost and latency with preceding runs. Its Python API also accepts a per-slice floor. The schema bundle includes eleven report and snapshot contracts plus a SHA-256 index. Scenario 8 exercises the import, drift and recovery checks, and repeatable export. The runtime requires only `pydantic>=2.7,<3`. [Architecture and statistical methods](docs/ARCHITECTURE.md)
+Import a resource/scope OTLP JSON export to check agent delegation and tool exchanges together. Append an `EvalRunSnapshot` for each completed evaluation with `EvalRunRegistry(path).append(snapshot)`. The trend gate compares the latest score, cost and latency with preceding runs. Its Python API also accepts a per-slice floor. The schema bundle includes 13 report and snapshot contracts plus a SHA-256 index. Scenario 8 exercises the import, drift and recovery checks, and repeatable export. The runtime requires only `pydantic>=2.7,<3`. [Architecture and statistical methods](docs/ARCHITECTURE.md)
 
 ## v0.4.0 handoffs, paired significance and tool fuzzing
 
@@ -250,10 +264,11 @@ MCP verification resolves internal JSON Pointers and checks every schema branch 
 | Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 | Reliability, schema composition and streaming | k=1/3/5 pass@k 0.533/0.667/0.667, pass^k 0.533/0.367/0.333, 1 flaky task, drop rejected True, 4/4 schema traps caught, 0 false positives, 500 traces, 500 plugin calls, 0 findings, budget rejected True |
 | Multi-agent handoffs, permutation significance and MCP fuzzing | 3 spans, depth 1, 2/2 defects caught, 256 exact permutations, two-sided p 0.0078125, MDE 0.06618, 2 valid and 6 invalid cases, 0 mismatches |
-| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 11 schemas, repeat checksum match True |
+| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 13 schemas, repeat checksum match True |
 | LLM-Judge calibration, Krippendorff alpha & A/B position-bias gate | kappa 0.6667, alpha 0.4000, ECE 0.0500, position bias rejected True, 1 cycle detected |
 | Rubric veto and agreement | score 0.88 vetoed, 3 judge pairs, 33.3% concordance |
 | Eval gate power planning | 385 independent samples per arm, 193 matched pairs, pilot underpowered True |
+| Failure attribution | 5/6 failed, 9 probes for 64 turns, relapse repair at turn 15, repeat summary SHA-256 match True |
 
 These measurements describe the bundled synthetic fixtures. The trajectory ratio counts message content, canonical argument text and result content. It excludes serialization overhead. The OOD negative controls separately introduce a shared group and a regression confined to the adversarial slice. The reported confidence interval uses sample-level percentile bootstrap resampling.
 

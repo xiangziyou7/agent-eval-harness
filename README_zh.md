@@ -1,4 +1,4 @@
-# agent-eval-harness v1.2.0
+# agent-eval-harness v1.3.0
 
 [English](README.md)
 
@@ -95,6 +95,20 @@ assert report.passed and report.final_output == "INDEX"
 
 向回放器传入 `ExecutionBudget` 或 `BudgetTracker` 可限制调用次数。调用方负责向跟踪器提供 token 用量和费用，耗时限额在准入时检查。熔断器按实例统计调用。`with breaker.probe()` 会记录成功、异常和取消。修复流程通过 `MonotonicRepairGate.run` 接收确定性的 `RepairTool` 和校验函数。工具处理状态副本，报告记录保留量检查、评分排序结果和最终提交的状态。
 
+## v1.3.0 轨迹失败根因归因与反事实前缀定位
+
+```sh
+aeh attribute trace.jsonl
+aeh attribute trace.jsonl --loop-threshold 3 --out attribution.json --fail-on-failure
+aeh attribute trace.jsonl --failure-turn 7 --json
+```
+
+`aeh attribute` 定位最早能解释未恢复故障的工具调用或返回结果。报告给出从零开始的轮次索引、根因类别、受影响的后续轮次，以及根因之后消耗的轮数和 token 数。成功重试可以清除先前的错误。默认情况下，同一工具使用相同参数失败三次即可判为重复错误循环。使用不同参数反复失败则可能判为重试耗尽。`--loop-threshold` 可将阈值设为任意大于等于 2 的整数。
+
+`--failure-turn` 指定每条轨迹的分析终点，包含该轮。默认输出失败数和轨迹总数。`--json` 或 `--out` 会输出规范化 JSON，包含批次摘要及按输入顺序排列的报告。空 JSONL 返回零条报告。启用 `--fail-on-failure` 后，只要有一条轨迹失败，退出码即为 1。输入无效时返回 2。
+
+Python 接口 `locate_minimal_counterfactual_prefix(trace, predicate=healthy)` 通过检查不同长度的前缀定位首次失败轮次。12 个离线基准场景中的最后一个验证二分搜索，以及发现中途恢复后回退扫描的结果。新增的两项归因产物使 Draft 2020-12 Schema 总数达到 13。引擎采用 Best-of-2 TEX 验证，两套对抗测试分别运行在两个候选实现上，形成 2x2 交叉验证矩阵。冻结的混合实现通过了合计 163 个对抗用例。
+
 ## v1.2.0 多指标评分与样本量规划
 
 将以下评分规则保存为 `rubric.json`。每项指标使用自己的原始量表和正权重，否决阈值也按原始量表判定。
@@ -160,7 +174,7 @@ aeh trend runs.jsonl --window 5 --max-score-drop 0.02 --json
 aeh export-schemas --out-dir contracts
 ```
 
-导入 OTLP JSON 的资源和作用域批次，可同时检查智能体交接与工具调用。每次评估结束后，用 `EvalRunRegistry(path).append(snapshot)` 追加一个 `EvalRunSnapshot`。趋势门禁将最新得分、成本和延迟与前序运行对照。Python 接口还支持切片得分下限。导出目录包含十一种产物的 Schema 和 SHA-256 索引。场景 8 验证链路导入、漂移告警、恢复通过和重复导出。运行时仅依赖 `pydantic>=2.7,<3`。[系统架构与统计方法](docs/ARCHITECTURE.md)
+导入 OTLP JSON 的资源和作用域批次，可同时检查智能体交接与工具调用。每次评估结束后，用 `EvalRunRegistry(path).append(snapshot)` 追加一个 `EvalRunSnapshot`。趋势门禁将最新得分、成本和延迟与前序运行对照。Python 接口还支持切片得分下限。导出目录包含十三种产物的 Schema 和 SHA-256 索引。场景 8 验证链路导入、漂移告警、恢复通过和重复导出。运行时仅依赖 `pydantic>=2.7,<3`。[系统架构与统计方法](docs/ARCHITECTURE.md)
 
 ## v0.4.0 多智能体交接、配对显著性与工具合约测试
 
@@ -250,10 +264,11 @@ MCP 校验器解析内部 JSON Pointer，检查各分支的悬空与循环引用
 | Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 | Reliability, schema composition and streaming | k=1/3/5 pass@k 0.533/0.667/0.667, pass^k 0.533/0.367/0.333, 1 flaky task, drop rejected True, 4/4 schema traps caught, 0 false positives, 500 traces, 500 plugin calls, 0 findings, budget rejected True |
 | Multi-agent handoffs, permutation significance and MCP fuzzing | 3 spans, depth 1, 2/2 defects caught, 256 exact permutations, two-sided p 0.0078125, MDE 0.06618, 2 valid and 6 invalid cases, 0 mismatches |
-| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 11 schemas, repeat checksum match True |
+| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 13 schemas, repeat checksum match True |
 | LLM-Judge calibration, Krippendorff alpha & A/B position-bias gate | kappa 0.6667, alpha 0.4000, ECE 0.0500, position bias rejected True, 1 cycle detected |
 | Rubric veto and agreement | score 0.88 vetoed, 3 judge pairs, 33.3% concordance |
 | Eval gate power planning | 385 independent samples per arm, 193 matched pairs, pilot underpowered True |
+| Failure attribution | 5/6 failed, 9 probes for 64 turns, relapse repair at turn 15, repeat summary SHA-256 match True |
 
 表格直接取自基准输出。轨迹场景统计消息正文、规范化参数和工具结果的字符数，保留比例的分母为压缩前字符数。OOD 负对照分别引入跨集合组别泄漏和仅发生在对抗切片的退化。置信区间按样本配对差值进行百分位自助法估计。这些数值对应仓库内的合成场景。
 

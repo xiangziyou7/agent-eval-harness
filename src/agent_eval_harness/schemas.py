@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ._core import Model, canonical, sha256, write_text
+from .attribution import AttributionReport, CorpusAttributionSummary
 from .calibration import CalibrationAuditReport
 from .handoff import HandoffAuditReport
 from .mcp_fuzzer import FuzzSuiteResult
@@ -18,7 +19,9 @@ from .trajectory import TrajectoryAuditReport
 
 SCHEMA_VERSION = "1.0.0"
 _MODELS: dict[str, type[Model]] = {
+    "AttributionReport": AttributionReport,
     "CalibrationAuditReport": CalibrationAuditReport,
+    "CorpusAttributionSummary": CorpusAttributionSummary,
     "EvalRunSnapshot": EvalRunSnapshot,
     "FuzzSuiteResult": FuzzSuiteResult,
     "HandoffAuditReport": HandoffAuditReport,
@@ -30,6 +33,12 @@ _MODELS: dict[str, type[Model]] = {
     "TrajectoryAuditReport": TrajectoryAuditReport,
     "TrendReport": TrendReport,
 }
+_SCHEMA_VERSIONS = {
+    AttributionReport: "1.3.0",
+    CorpusAttributionSummary: "1.3.0",
+    PowerPlanReport: "1.2.0",
+    RubricEvaluationReport: "1.2.0",
+}
 
 
 def export_artifact_schemas() -> dict[str, dict[str, Any]]:
@@ -40,11 +49,7 @@ def export_artifact_schemas() -> dict[str, dict[str, Any]]:
             {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "title": name,
-                "x-aeh-schema-version": (
-                    "1.2.0"
-                    if model in (PowerPlanReport, RubricEvaluationReport)
-                    else SCHEMA_VERSION
-                ),
+                "x-aeh-schema-version": _SCHEMA_VERSIONS.get(model, SCHEMA_VERSION),
             }
         )
         result[name] = json.loads(canonical(schema))

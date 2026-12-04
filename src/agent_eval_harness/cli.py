@@ -11,6 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from ._benchmark import benchmark, render_benchmark_report
 from ._core import canonical, jsonl, write_text
+from .attribution import attribute_trajectory_failure, summarize_failure_attributions
 from .calibration import (
     CalibrationAuditReport,
     CalibrationGateConfig,
@@ -57,6 +58,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     verify.add_argument("file", type=Path)
     verify.add_argument("--max-tool-output-chars", type=int, default=65536)
+    attribute = subs.add_parser("attribute", help="locate root causes of trajectory failures")
+    attribute.add_argument("trajectories_jsonl", type=Path)
+    attribute.add_argument("--loop-threshold", type=int, default=3, help="minimum failing attempts")
+    attribute.add_argument("--failure-turn", type=int, help="last turn to inspect (zero-based)")
+    attribute.add_argument("--fail-on-failure", action="store_true")
+    attribute.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    attribute.add_argument("--out", type=Path, help="save the canonical JSON batch")
     compact = subs.add_parser("compact", help="retain whole tool exchanges")
     compact.add_argument("file", type=Path)
     compact.add_argument("--out", type=Path, required=True)
@@ -291,6 +299,31 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if args.command == "benchmark":
         return benchmark(args.out_dir, args.check)
+    if args.command == "attribute":
+        if args.loop_threshold < 2:
+            raise ValueError("loop_threshold must be at least 2")
+        if args.failure_turn is not None and args.failure_turn < 0:
+            raise ValueError("failure_turn must be nonnegative")
+        attributions = [
+            attribute_trajectory_failure(
+                trace, failure_turn=args.failure_turn, loop_threshold=args.loop_threshold
+            )
+            for trace in load_trajectory_jsonl(args.trajectories_jsonl)
+        ]
+        summary = summarize_failure_attributions(attributions)
+        if args.json or args.out:
+            payload = canonical(
+                {
+                    "summary": summary.model_dump(mode="json"),
+                    "reports": [report.model_dump(mode="json") for report in attributions],
+                }
+            )
+            if args.out:
+                write_text(args.out, payload + "\n")
+            print(payload)
+        else:
+            print(f"{summary.failed_trajectories}/{summary.total_trajectories} trajectories failed")
+        return int(args.fail_on_failure and summary.failed_trajectories > 0)
     if args.command == "report":
         _write_report(args)
         return 0

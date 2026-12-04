@@ -1,4 +1,4 @@
-# Agent evaluation harness v1.2.0
+# Agent evaluation harness v1.3.0
 
 The CLI, Python API and composite action use the same offline evaluators. Python 3.11+ and Pydantic 2.7+ (within major version 2) provide the runtime. The benchmark constructs its evidence locally.
 
@@ -16,18 +16,27 @@ The CLI, Python API and composite action use the same offline evaluators. Python
 | `calibration` | Pair ratings by item and compare reversed presentations by candidate ID. | Judge agreement, reliability bins, bias and gate decisions |
 | `rubric` | Normalize each criterion on its declared scale, apply weights, then check vetoes. Match judges by item and evaluator ID. | Per-rating decisions, pair counts and judge agreement |
 | `power` | Plan equal-sized arms under a declared effect and covariance. Use pilot scores to estimate achievable power at existing arm sizes. | Sample size, achieved power, detectable effect and assumptions |
-| `schemas`, `html_report` | Export eleven Draft 2020-12 schemas. The index hashes the exact UTF-8 bytes including the final LF. HTML escapes evidence and embeds its SVGs. | Versioned schema bundle and standalone HTML |
+| `attribution` | Link normalized calls, results and retries by occurrence. Resolve recovered attempts before scoring the remaining evidence. | Attribution report and corpus summary |
+| `schemas`, `html_report` | Export 13 Draft 2020-12 schemas. The index hashes the exact UTF-8 bytes including the final LF. HTML escapes evidence and embeds its SVGs. | Versioned schema bundle and standalone HTML |
 
-The eight v1.0.0 artifacts and the v1.1.0 calibration artifact retain their original serialized schemas. The two new schemas carry artifact version `1.2.0`. The bundle index uses the existing `1.0.0` index format.
+The eight v1.0.0 artifacts and the v1.1.0 calibration artifact carry schema version `1.0.0`. Power planning and rubric evaluation use `1.2.0`. The two attribution schemas use `1.3.0`. The bundle index uses format `1.0.0`.
 
 An OTLP import retains nanosecond timestamps in span metadata and computes latency from their integer difference. Resource-level agent identity provides a fallback for spans. Prompts appear at span start and completions at span end. Sorted event times and span IDs provide reproducible ordering. A tool call and its recorded output form one exchange at the tool start, including when tools overlap. A missing output leaves an open call for the integrity audit. When a batch contains multiple trace IDs, the adapter emits each trace contiguously and prefixes span, parent and call IDs with the trace ID and a slash. Span metadata retains the source IDs. A single-trace batch keeps the original IDs.
+
+## Failure attribution and prefix localization
+
+`aeh attribute trajectories.jsonl --out batch.json` normalizes each input row and writes a batch containing `reports` and `summary`. Each report records the earliest unresolved origin, weighted turn-level evidence, causal edges and a repair index. The prefix before that index is preserved. Wasted turns and tokens count only the suffix after the repair turn. The corpus summary counts root causes and averages prefix and waste metrics across failed trajectories. Each model's SHA-256 covers its canonical JSON with the digest field omitted.
+
+`--failure-turn` supplies an inclusive zero-based cutoff for every trace. With a custom healthy-prefix predicate, `locate_minimal_counterfactual_prefix` first checks the full trajectory. For a failing trace it bisects prefix lengths, then audits additional samples. On long traces, `monotonic_verified` describes the observed samples. A conflicting sample triggers a scan from the beginning to locate the earliest failure.
+
+Best-of-2 TEX verification crossed two candidate implementations with two adversarial suites. Each suite exercised both candidates, and the frozen hybrid passed the combined 163 cases. Scenario 12 exercises those behaviors at the release boundary with malformed arguments, guard denials, recovery on a different tool from the fatal error, identical and varying retries, both prefix search paths and a repeatable summary digest.
 
 ## Exit-code contract
 
 | Code | CLI behavior |
 |---|---|
 | 0 | A check passed or an import, compaction, report or schema export completed. A rendered report may contain failed checks. |
-| 1 | A completed evaluation failed its gate. This includes verified OTLP defects, trend alerts, fuzz mismatches and a diff with `--fail-on-drift`. |
+| 1 | A completed evaluation failed its gate. This includes verified OTLP defects, trend alerts, fuzz mismatches, a diff with `--fail-on-drift`, and attributed failures with `--fail-on-failure`. |
 | 2 | Invalid arguments, unreadable files, malformed data or an output error prevented the command from completing. |
 
 The action passes an argument vector to the same CLI process and propagates its exit status. Consumers can verify schema files against `index.json` before validating JSON artifacts.
