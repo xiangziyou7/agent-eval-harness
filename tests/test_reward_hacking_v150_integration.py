@@ -9,7 +9,7 @@ from agent_eval_harness.cli import main
 
 
 def test_public_api_and_legacy_schema_bytes(tmp_path):
-    assert aeh.__version__ == "1.5.0"
+    assert aeh.__version__ == "1.5.1"
     for name in reward_hacking.__all__:
         assert name in aeh.__all__
         assert getattr(aeh, name) is getattr(reward_hacking, name)

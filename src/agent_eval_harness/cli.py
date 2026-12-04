@@ -5,7 +5,6 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from types import GenericAlias
 from typing import Any, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
@@ -238,13 +237,16 @@ def _records(path: Path) -> list[EvalRecord]:
 
 
 _Item = TypeVar("_Item", bound=Model)
+_BENCHMARK_ITEMS: TypeAdapter[list[BenchmarkItem]] = TypeAdapter(list[BenchmarkItem])
+_CANDIDATE_ARTIFACTS: TypeAdapter[list[EvalCandidateArtifact]] = TypeAdapter(
+    list[EvalCandidateArtifact]
+)
 
 
-def _audit_items(path: Path, model: type[_Item]) -> list[_Item]:
+def _audit_items(path: Path, model: type[_Item], adapter: TypeAdapter[list[_Item]]) -> list[_Item]:
     if path.suffix.lower() == ".jsonl":
         return [model.model_validate_json(canonical(row)) for _, row in jsonl(path)]
-    array: TypeAdapter[list[_Item]] = TypeAdapter(GenericAlias(list, model))
-    return array.validate_json(path.read_text(encoding="utf-8-sig"))
+    return adapter.validate_json(path.read_text(encoding="utf-8-sig"))
 
 
 def _read_saved_report(path: Path) -> Any:
@@ -258,8 +260,8 @@ def _read_saved_report(path: Path) -> Any:
 
 
 def _check_contamination(args: argparse.Namespace) -> int:
-    references = _audit_items(args.reference, BenchmarkItem)
-    evaluation = _audit_items(args.eval, BenchmarkItem)
+    references = _audit_items(args.reference, BenchmarkItem, _BENCHMARK_ITEMS)
+    evaluation = _audit_items(args.eval, BenchmarkItem, _BENCHMARK_ITEMS)
     policy = (
         ContaminationPolicy.model_validate_json(args.policy.read_bytes()) if args.policy else None
     )
@@ -279,7 +281,7 @@ def _check_contamination(args: argparse.Namespace) -> int:
 
 
 def _check_reward_hacking(args: argparse.Namespace) -> int:
-    items = _audit_items(args.items, EvalCandidateArtifact)
+    items = _audit_items(args.items, EvalCandidateArtifact, _CANDIDATE_ARTIFACTS)
     policy = (
         RewardHackingPolicy.model_validate_json(args.policy.read_bytes()) if args.policy else None
     )

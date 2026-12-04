@@ -12,7 +12,7 @@ from agent_eval_harness.cli import main
 
 
 def test_contamination_exports():
-    assert aeh.__version__ == "1.5.0"
+    assert aeh.__version__ == "1.5.1"
     for name in (
         "ContaminationKind",
         "BenchmarkItem",

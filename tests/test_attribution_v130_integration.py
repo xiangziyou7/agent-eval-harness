@@ -33,7 +33,7 @@ def jsonl_file(tmp_path, rows):
 
 
 def test_release_exports():
-    assert aeh.__version__ == "1.5.0"
+    assert aeh.__version__ == "1.5.1"
     for name in (
         "AttributionCategory",
         "CausalRelation",

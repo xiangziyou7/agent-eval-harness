@@ -178,7 +178,7 @@ def test_version_and_exports():
     assert (
         aeh.__version__
         == tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-        == "1.5.0"
+        == "1.5.1"
     )
     assert all(hasattr(aeh, name) for name in aeh.__all__)
     assert aeh.OODGateReport is aeh.OODGateResult
