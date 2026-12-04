@@ -137,6 +137,18 @@ from .replay import (
     ReplayTape,
     ReplayToolProxy,
 )
+from .reward_hacking import (
+    EvalCandidateArtifact,
+    RewardHackingFinding,
+    RewardHackingKind,
+    RewardHackingPolicy,
+    RewardHackingReport,
+    RiskSeverity,
+    SliceGoodhartSummary,
+    audit_reward_hacking,
+    compute_spearman_rho,
+    verify_reward_hacking_report,
+)
 from .rubric import (
     CriterionAgreement,
     EvalRubric,
@@ -172,7 +184,7 @@ from .trajectory import (
     verify_trajectory_integrity,
 )
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -203,6 +215,7 @@ __all__ = [
     "CounterfactualPrefix",
     "CriterionAgreement",
     "DivergenceKind",
+    "EvalCandidateArtifact",
     "EvalRecord",
     "EvalRubric",
     "EvalRunRegistry",
@@ -253,12 +266,18 @@ __all__ = [
     "ReplayReport",
     "ReplayTape",
     "ReplayToolProxy",
+    "RewardHackingFinding",
+    "RewardHackingKind",
+    "RewardHackingPolicy",
+    "RewardHackingReport",
+    "RiskSeverity",
     "RubricAgreementReport",
     "RubricCriterion",
     "RubricEvaluationReport",
     "RubricItemResult",
     "RubricScoreInput",
     "RuleRegistry",
+    "SliceGoodhartSummary",
     "SliceReliability",
     "SliceResult",
     "SplitLeakageReport",
@@ -282,10 +301,12 @@ __all__ = [
     "attribute_trajectory_failure",
     "audit_contamination",
     "audit_pairwise_bias",
+    "audit_reward_hacking",
     "check_group_leakage",
     "cohens_kappa",
     "compact_trajectory",
     "compute_paired_significance",
+    "compute_spearman_rho",
     "deterministic_bootstrap_ci",
     "diff_trajectories",
     "diff_trajectory_pairs",
@@ -321,6 +342,7 @@ __all__ = [
     "unbiased_pass_hat_k",
     "verify_contamination_report",
     "verify_invocation",
+    "verify_reward_hacking_report",
     "verify_tool_specs",
     "verify_trajectory_integrity",
     "write_schema_bundle",

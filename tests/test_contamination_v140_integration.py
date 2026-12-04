@@ -12,7 +12,7 @@ from agent_eval_harness.cli import main
 
 
 def test_contamination_exports():
-    assert aeh.__version__ == "1.4.0"
+    assert aeh.__version__ == "1.5.0"
     for name in (
         "ContaminationKind",
         "BenchmarkItem",
@@ -130,13 +130,15 @@ def test_schema_bundle_preserves_v130_bytes(tmp_path):
     checksums = {
         p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in tmp_path.glob("*.schema.json")
     }
-    assert len(checksums) == 16 and checksums == index["checksums"]
+    assert len(checksums) == 19 and checksums == index["checksums"]
     for name in ("BenchmarkItem", "ContaminationPolicy", "ContaminationReport"):
         filename = f"{name}.schema.json"
         schema = json.loads((tmp_path / filename).read_bytes())
         assert schema["x-aeh-schema-version"] == "1.4.0"
         assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
         checksums.pop(filename)
+    for name in ("EvalCandidateArtifact", "RewardHackingPolicy", "RewardHackingReport"):
+        checksums.pop(f"{name}.schema.json")
     # Digest of the exact thirteen file checksums from the v1.3.0 bundle.
     legacy = json.dumps(checksums, sort_keys=True, separators=(",", ":")).encode()
     assert (
@@ -156,7 +158,7 @@ def test_benchmark_entry_point_parity(tmp_path, monkeypatch):
     for name in ("summary.json", "summary.md"):
         assert (runner / name).read_bytes() == (cli / name).read_bytes()
     suite = json.loads((cli / "summary.json").read_bytes())
-    assert suite["passed"] and suite["repeat_match"] and len(suite["scenarios"]) == 14
+    assert suite["passed"] and suite["repeat_match"] and len(suite["scenarios"]) == 15
     clean = suite["scenarios"]["contamination_clean"]
     assert clean["verified"] and clean["contaminated"] == 0 and clean["evaluated"] == 1
     leaked = suite["scenarios"]["contamination_leakage"]

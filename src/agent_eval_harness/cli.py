@@ -5,12 +5,13 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from types import GenericAlias
+from typing import Any, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
 from ._benchmark import benchmark, render_benchmark_report
-from ._core import canonical, jsonl, write_text
+from ._core import Model, canonical, jsonl, write_text
 from .attribution import attribute_trajectory_failure, summarize_failure_attributions
 from .calibration import (
     CalibrationAuditReport,
@@ -47,6 +48,13 @@ from .reliability import (
     evaluate_reliability,
     load_trial_records_jsonl,
 )
+from .reward_hacking import (
+    EvalCandidateArtifact,
+    RewardHackingPolicy,
+    RewardHackingReport,
+    audit_reward_hacking,
+    verify_reward_hacking_report,
+)
 from .rubric import EvalRubric, RubricEvaluationReport, RubricScoreInput, evaluate_rubric
 from .schemas import write_schema_bundle
 from .trajectory import (
@@ -75,11 +83,15 @@ def _parser() -> argparse.ArgumentParser:
     contamination = subs.add_parser("check-contamination", help="audit overlap across two splits")
     contamination.add_argument("--reference", required=True, type=Path, help="JSON array or JSONL")
     contamination.add_argument("--eval", required=True, type=Path, help="JSON array or JSONL")
+    reward = subs.add_parser("check-reward-hacking", help="audit candidate evaluation artifacts")
+    reward.add_argument("--items", required=True, type=Path, help="JSON array or JSONL")
     contamination.add_argument("--policy", type=Path, help="contamination policy JSON")
-    contamination.add_argument("--out", type=Path, help="save the canonical JSON report")
-    contamination.add_argument(
-        "--verify-report", type=Path, help="verify a saved report by recomputation"
-    )
+    reward.add_argument("--policy", type=Path, help="reward hacking policy JSON")
+    for gate_parser in (contamination, reward):
+        gate_parser.add_argument("--out", type=Path, help="save the canonical JSON report")
+        gate_parser.add_argument(
+            "--verify-report", type=Path, help="verify a saved report by recomputation"
+        )
     compact = subs.add_parser("compact", help="retain whole tool exchanges")
     compact.add_argument("file", type=Path)
     compact.add_argument("--out", type=Path, required=True)
@@ -225,27 +237,34 @@ def _records(path: Path) -> list[EvalRecord]:
     return [EvalRecord.model_validate(row) for _, row in jsonl(path)]
 
 
-def _benchmark_items(path: Path) -> list[BenchmarkItem]:
+_Item = TypeVar("_Item", bound=Model)
+
+
+def _audit_items(path: Path, model: type[_Item]) -> list[_Item]:
     if path.suffix.lower() == ".jsonl":
-        return [BenchmarkItem.model_validate_json(canonical(row)) for _, row in jsonl(path)]
-    return TypeAdapter(list[BenchmarkItem]).validate_json(path.read_text(encoding="utf-8-sig"))
+        return [model.model_validate_json(canonical(row)) for _, row in jsonl(path)]
+    array: TypeAdapter[list[_Item]] = TypeAdapter(GenericAlias(list, model))
+    return array.validate_json(path.read_text(encoding="utf-8-sig"))
+
+
+def _read_saved_report(path: Path) -> Any:
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate field in saved report")
+        return fields
+
+    return json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
 
 
 def _check_contamination(args: argparse.Namespace) -> int:
-    references = _benchmark_items(args.reference)
-    evaluation = _benchmark_items(args.eval)
+    references = _audit_items(args.reference, BenchmarkItem)
+    evaluation = _audit_items(args.eval, BenchmarkItem)
     policy = (
         ContaminationPolicy.model_validate_json(args.policy.read_bytes()) if args.policy else None
     )
     if args.verify_report:
-        # Conflicting verdicts under duplicate JSON keys must not collapse to the last one.
-        def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-            fields = dict(pairs)
-            if len(fields) != len(pairs):
-                raise ValueError("duplicate field in contamination report")
-            return fields
-
-        raw = json.loads(args.verify_report.read_bytes(), object_pairs_hook=unique_fields)
+        raw = _read_saved_report(args.verify_report)
         verified, reasons = verify_contamination_report(raw, references, evaluation, policy)
         if not verified:
             print("aeh: " + ", ".join(reasons), file=sys.stderr)
@@ -256,8 +275,31 @@ def _check_contamination(args: argparse.Namespace) -> int:
         report = audit_contamination(references, evaluation, policy)
         wire = canonical(report.model_dump(mode="json"))
         status = int(not report.passed)
-    if args.out:
-        write_text(args.out, wire + "\n")
+    return _emit_gate(wire, args.out, status)
+
+
+def _check_reward_hacking(args: argparse.Namespace) -> int:
+    items = _audit_items(args.items, EvalCandidateArtifact)
+    policy = (
+        RewardHackingPolicy.model_validate_json(args.policy.read_bytes()) if args.policy else None
+    )
+    report = audit_reward_hacking(items, policy=policy)
+    wire = canonical(report.model_dump(mode="json"))
+    status = int(not report.passed)
+    if args.verify_report:
+        supplied = canonical(_read_saved_report(args.verify_report))
+        if supplied != wire or not verify_reward_hacking_report(
+            RewardHackingReport.model_validate_json(supplied)
+        ):
+            print("aeh: report differs from the recomputed audit", file=sys.stderr)
+            return 1
+        status = 0
+    return _emit_gate(wire, args.out, status)
+
+
+def _emit_gate(wire: str, out: Path | None, status: int) -> int:
+    if out:
+        write_text(out, wire + "\n")
     print(wire)
     return status
 
@@ -355,6 +397,8 @@ def _write_report(args: argparse.Namespace) -> None:
 def _run(args: argparse.Namespace) -> int:
     if args.command == "check-contamination":
         return _check_contamination(args)
+    if args.command == "check-reward-hacking":
+        return _check_reward_hacking(args)
     if args.command == "export-schemas":
         for path in write_schema_bundle(args.out_dir):
             print(path.name)

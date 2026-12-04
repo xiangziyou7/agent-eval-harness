@@ -1,4 +1,4 @@
-# agent-eval-harness v1.4.0
+# agent-eval-harness v1.5.0
 
 [简体中文](README_zh.md)
 
@@ -95,6 +95,21 @@ A tape stores canonical arguments, their SHA-256 and recorded text outcomes in s
 
 Pass an `ExecutionBudget` or a `BudgetTracker` to replay to limit attempts. Token and cost limits use caller-supplied usage in the tracker. Wall-time checks run at admission. A circuit breaker tracks the calls routed through that instance. `with breaker.probe()` accounts for success, exceptions and cancellation. For repairs, supply deterministic `RepairTool` functions and a verifier to `MonotonicRepairGate.run`. Tools receive isolated state copies. The report records retention failures, rank comparisons and the final committed state.
 
+## v1.5.0 reward hacking audit
+
+Supply a JSON array or a JSONL file with a unique `item_id` per candidate. The audit checks path and patch changes, judge overrides, hidden characters, rubric stuffing, benchmark lookups and seed scores. It also measures proxy false passes and length bias across candidates.
+
+```sh
+aeh check-reward-hacking --items candidates.jsonl --policy policy.json --out audit.json
+aeh check-reward-hacking --items candidates.jsonl --policy policy.json --verify-report audit.json
+```
+
+The policy is optional. Audit mode returns 0 within the finding budgets and 1 when a budget is exceeded. Verification returns 0 when the saved report matches a fresh audit, including a failed gate. A report mismatch returns 1. Invalid input and file errors return 2.
+
+In Python, pass an iterable of `EvalCandidateArtifact` and an optional `RewardHackingPolicy` to `audit_reward_hacking`. The resulting `RewardHackingReport` contains `RewardHackingFinding` records classified by `RewardHackingKind` and `RiskSeverity`, plus a `SliceGoodhartSummary` for each slice. The false-pass denominator includes every known oracle outcome. The length correlation uses oracle failures with a proxy score. `compute_spearman_rho` uses average ranks for ties and returns `None` for undefined correlations. `verify_reward_hacking_report` checks the digest and internal consistency. CLI verification also checks the original inputs and policy.
+
+All 2,976 release tests passed, including 272 frozen Candidate A cases and 244 Candidate B cases for TEX #22. Scenario 15 exercises all nine finding kinds, the item partition and rejection of a forged report.
+
 ## v1.4.0 benchmark contamination checks
 
 Supply a JSON array or a `.jsonl` file with one benchmark item per line for each split. Each item needs a unique `item_id` within its split and a `prompt_text` field. For tool-only items use an empty prompt and a nonempty `tool_sequence`. Optional `group_id` and boolean `passed` fields enable group leakage and pass-rate analysis.
@@ -186,7 +201,7 @@ aeh trend runs.jsonl --window 5 --max-score-drop 0.02 --json
 aeh export-schemas --out-dir contracts
 ```
 
-Import a resource/scope OTLP JSON export to check agent delegation and tool exchanges together. Append an `EvalRunSnapshot` for each completed evaluation with `EvalRunRegistry(path).append(snapshot)`. The trend gate compares the latest score, cost and latency with preceding runs. Its Python API also accepts a per-slice floor. The schema bundle includes 16 artifact contracts plus a SHA-256 index. Scenario 8 exercises the import, drift and recovery checks, and repeatable export. The runtime requires only `pydantic>=2.7,<3`. [Architecture and statistical methods](docs/ARCHITECTURE.md)
+Import a resource/scope OTLP JSON export to check agent delegation and tool exchanges together. Append an `EvalRunSnapshot` for each completed evaluation with `EvalRunRegistry(path).append(snapshot)`. The trend gate compares the latest score, cost and latency with preceding runs. Its Python API also accepts a per-slice floor. The schema bundle includes 19 artifact contracts plus a SHA-256 index. Scenario 8 exercises the import, drift and recovery checks, and repeatable export. The runtime requires only `pydantic>=2.7,<3`. [Architecture and statistical methods](docs/ARCHITECTURE.md)
 
 ## v0.4.0 handoffs, paired significance and tool fuzzing
 
@@ -276,13 +291,14 @@ MCP verification resolves internal JSON Pointers and checks every schema branch 
 | Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 | Reliability, schema composition and streaming | k=1/3/5 pass@k 0.533/0.667/0.667, pass^k 0.533/0.367/0.333, 1 flaky task, drop rejected True, 4/4 schema traps caught, 0 false positives, 500 traces, 500 plugin calls, 0 findings, budget rejected True |
 | Multi-agent handoffs, permutation significance and MCP fuzzing | 3 spans, depth 1, 2/2 defects caught, 256 exact permutations, two-sided p 0.0078125, MDE 0.06618, 2 valid and 6 invalid cases, 0 mismatches |
-| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 16 schemas, repeat checksum match True |
+| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 19 schemas, repeat checksum match True |
 | LLM-Judge calibration, Krippendorff alpha & A/B position-bias gate | kappa 0.6667, alpha 0.4000, ECE 0.0500, position bias rejected True, 1 cycle detected |
 | Rubric veto and agreement | score 0.88 vetoed, 3 judge pairs, 33.3% concordance |
 | Eval gate power planning | 385 independent samples per arm, 193 matched pairs, pilot underpowered True |
 | Failure attribution | 5/6 failed, 9 probes for 64 turns, relapse repair at turn 15, repeat summary SHA-256 match True |
 | Clean evaluation split | 0/1 contaminated, report verified True |
 | Cross-split contamination | 4 overlap kinds, inflation 50.0 pp, gate passed False, forged report rejected True |
+| Reward hacking | 9 finding kinds, 1 flagged, 3 clean, verbosity rho 1.0, false-pass rate 25%, forged report rejected True |
 
 These measurements describe the bundled synthetic fixtures. The trajectory ratio counts message content, canonical argument text and result content. It excludes serialization overhead. The OOD negative controls separately introduce a shared group and a regression confined to the adversarial slice. The reported confidence interval uses sample-level percentile bootstrap resampling.
 

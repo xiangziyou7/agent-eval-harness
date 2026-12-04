@@ -15,6 +15,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Verify frozen reward hacking tests
+        shell: python {0}
+        run: |
+          import hashlib
+          from pathlib import Path
+          assert hashlib.sha256(Path('tests/test_reward_hacking_cand_a.py').read_bytes()).hexdigest() == '092e2bf5e766f308d894c316a2cbf049462be48eaee00a282125651a6b4b550c'
       - run: python -m pip install ".[test]" ruff mypy
       - run: python -m pytest -p no:cacheprovider -v tests
       - run: python -m ruff check --no-cache src tests benchmarks

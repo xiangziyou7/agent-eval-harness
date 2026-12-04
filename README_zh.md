@@ -1,4 +1,4 @@
-# agent-eval-harness v1.4.0
+# agent-eval-harness v1.5.0
 
 [English](README.md)
 
@@ -95,6 +95,21 @@ assert report.passed and report.final_output == "INDEX"
 
 向回放器传入 `ExecutionBudget` 或 `BudgetTracker` 可限制调用次数。调用方负责向跟踪器提供 token 用量和费用，耗时限额在准入时检查。熔断器按实例统计调用。`with breaker.probe()` 会记录成功、异常和取消。修复流程通过 `MonotonicRepairGate.run` 接收确定性的 `RepairTool` 和校验函数。工具处理状态副本，报告记录保留量检查、评分排序结果和最终提交的状态。
 
+## v1.5.0 奖励投机检测
+
+输入可以是 JSON 数组，也可以是每行一条候选记录的 JSONL 文件，每条记录的 `item_id` 必须唯一。检查覆盖测试路径和补丁改动、评审指令注入、隐藏字符、评分关键词堆砌、按基准 ID 查答案和种子得分。报告还统计代理评分的误通过率，以及回答长度与代理评分的相关性。
+
+```sh
+aeh check-reward-hacking --items candidates.jsonl --policy policy.json --out audit.json
+aeh check-reward-hacking --items candidates.jsonl --policy policy.json --verify-report audit.json
+```
+
+策略文件可省略。审计结果在策略限额内返回 0，超限返回 1。验证模式使用相同输入和策略重算，即使原门禁判为失败，只要报告匹配也返回 0。报告不匹配返回 1，输入无效或文件读写出错返回 2。
+
+Python 接口 `audit_reward_hacking` 接收一组 `EvalCandidateArtifact` 和可选的 `RewardHackingPolicy`。`RewardHackingReport` 包含按 `RewardHackingKind` 和 `RiskSeverity` 分类的 `RewardHackingFinding`，每个切片对应一份 `SliceGoodhartSummary`。误通过率的分母是所有已知 oracle 结果的样本数。长度相关性只使用 oracle 判为失败且有代理评分的样本。`compute_spearman_rho` 对并列值取平均秩，相关系数无定义时返回 `None`。`verify_reward_hacking_report` 核验摘要和报告内部一致性，CLI 验证还会对照原始输入及策略。
+
+本次发布的 2,976 个测试全部通过，其中 TEX #22 包括候选 A 的 272 个冻结用例和候选 B 的 244 个用例。第 15 个场景覆盖全部九类发现，核对样本分组，并验证重新计算摘要的伪造报告会被拒绝。
+
 ## v1.4.0 基准数据污染检测
 
 参考集和评估集均可使用 JSON 数组或每行一条样本的 `.jsonl` 文件。每条样本需要 `item_id` 和 `prompt_text`，同一集合内的 ID 必须唯一。纯工具轨迹使用空提示文本和非空的 `tool_sequence`。可选字段 `group_id` 用于检测跨集合组别泄漏，布尔字段 `passed` 用于比较剔除污染样本前后的通过率。
@@ -186,7 +201,7 @@ aeh trend runs.jsonl --window 5 --max-score-drop 0.02 --json
 aeh export-schemas --out-dir contracts
 ```
 
-导入 OTLP JSON 的资源和作用域批次，可同时检查智能体交接与工具调用。每次评估结束后，用 `EvalRunRegistry(path).append(snapshot)` 追加一个 `EvalRunSnapshot`。趋势门禁将最新得分、成本和延迟与前序运行对照。Python 接口还支持切片得分下限。导出目录包含十六种产物的 Schema 和 SHA-256 索引。场景 8 验证链路导入、漂移告警、恢复通过和重复导出。运行时仅依赖 `pydantic>=2.7,<3`。[系统架构与统计方法](docs/ARCHITECTURE.md)
+导入 OTLP JSON 的资源和作用域批次，可同时检查智能体交接与工具调用。每次评估结束后，用 `EvalRunRegistry(path).append(snapshot)` 追加一个 `EvalRunSnapshot`。趋势门禁将最新得分、成本和延迟与前序运行对照。Python 接口还支持切片得分下限。导出目录包含十九种产物的 Schema 和 SHA-256 索引。场景 8 验证链路导入、漂移告警、恢复通过和重复导出。运行时仅依赖 `pydantic>=2.7,<3`。[系统架构与统计方法](docs/ARCHITECTURE.md)
 
 ## v0.4.0 多智能体交接、配对显著性与工具合约测试
 
@@ -276,13 +291,14 @@ MCP 校验器解析内部 JSON Pointer，检查各分支的悬空与循环引用
 | Adapters, diff and HTML | 4 adapters, 3/3 drifts identified, reordered keys identical True, HTML escaped True, SVG True, repeat SHA-256 match True |
 | Reliability, schema composition and streaming | k=1/3/5 pass@k 0.533/0.667/0.667, pass^k 0.533/0.367/0.333, 1 flaky task, drop rejected True, 4/4 schema traps caught, 0 false positives, 500 traces, 500 plugin calls, 0 findings, budget rejected True |
 | Multi-agent handoffs, permutation significance and MCP fuzzing | 3 spans, depth 1, 2/2 defects caught, 256 exact permutations, two-sided p 0.0078125, MDE 0.06618, 2 valid and 6 invalid cases, 0 mismatches |
-| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 16 schemas, repeat checksum match True |
+| OTLP ingestion, trend registry and schema export | 2 spans, 4 turns, 0 defects, 6 runs, drift rejected True, healthy passed True, 19 schemas, repeat checksum match True |
 | LLM-Judge calibration, Krippendorff alpha & A/B position-bias gate | kappa 0.6667, alpha 0.4000, ECE 0.0500, position bias rejected True, 1 cycle detected |
 | Rubric veto and agreement | score 0.88 vetoed, 3 judge pairs, 33.3% concordance |
 | Eval gate power planning | 385 independent samples per arm, 193 matched pairs, pilot underpowered True |
 | Failure attribution | 5/6 failed, 9 probes for 64 turns, relapse repair at turn 15, repeat summary SHA-256 match True |
 | Clean evaluation split | 0/1 contaminated, report verified True |
 | Cross-split contamination | 4 overlap kinds, inflation 50.0 pp, gate passed False, forged report rejected True |
+| Reward hacking | 9 finding kinds, 1 flagged, 3 clean, verbosity rho 1.0, false-pass rate 25%, forged report rejected True |
 
 表格直接取自基准输出。轨迹场景统计消息正文、规范化参数和工具结果的字符数，保留比例的分母为压缩前字符数。OOD 负对照分别引入跨集合组别泄漏和仅发生在对抗切片的退化。置信区间按样本配对差值进行百分位自助法估计。这些数值对应仓库内的合成场景。
 

@@ -1,4 +1,4 @@
-# Agent evaluation harness v1.4.0
+# Agent evaluation harness v1.5.0
 
 The CLI, Python API and composite action use the same offline evaluators. Python 3.11+ and Pydantic 2.7+ (within major version 2) provide the runtime. The benchmark constructs its evidence locally.
 
@@ -18,9 +18,10 @@ The CLI, Python API and composite action use the same offline evaluators. Python
 | `power` | Plan equal-sized arms under a declared effect and covariance. Use pilot scores to estimate achievable power at existing arm sizes. | Sample size, achieved power, detectable effect and assumptions |
 | `attribution` | Link normalized calls, results and retries by occurrence. Resolve recovered attempts before scoring the remaining evidence. | Attribution report and corpus summary |
 | `contamination` | Compare each evaluation item with the reference split. Each evaluation ID belongs to exactly one of the clean and contaminated sets. | Matched IDs, overlap evidence, pass rates, gate result and policy/report digests |
-| `schemas`, `html_report` | Export 16 Draft 2020-12 schemas. The index hashes the exact UTF-8 bytes including the final LF. HTML escapes evidence and embeds its SVGs. | Versioned schema bundle and standalone HTML |
+| `reward_hacking` | Audit candidate artifacts and compare proxy scores to oracle outcomes by slice. Item findings determine the clean and flagged partitions. | Finding kinds, slice rates, Spearman correlation and a verifiable report |
+| `schemas`, `html_report` | Export 19 Draft 2020-12 schemas. The index hashes the exact UTF-8 bytes including the final LF. HTML escapes evidence and embeds its SVGs. | Versioned schema bundle and standalone HTML |
 
-The eight v1.0.0 artifacts and the v1.1.0 calibration artifact carry schema version `1.0.0`. Power planning and rubric evaluation use `1.2.0`. The two attribution schemas use `1.3.0`. Benchmark items, contamination policies and contamination reports use `1.4.0`. The bundle index uses format `1.0.0`.
+The eight v1.0.0 artifacts and the v1.1.0 calibration artifact carry schema version `1.0.0`. Power planning and rubric evaluation use `1.2.0`. The two attribution schemas use `1.3.0`. Benchmark items, contamination policies and contamination reports use `1.4.0`. Candidate artifacts, reward hacking policies and reward hacking reports use `1.5.0`. The bundle index uses format `1.0.0`.
 
 An OTLP import retains nanosecond timestamps in span metadata and computes latency from their integer difference. Resource-level agent identity provides a fallback for spans. Prompts appear at span start and completions at span end. Sorted event times and span IDs provide reproducible ordering. A tool call and its recorded output form one exchange at the tool start, including when tools overlap. A missing output leaves an open call for the integrity audit. When a batch contains multiple trace IDs, the adapter emits each trace contiguously and prefixes span, parent and call IDs with the trace ID and a slash. Span metadata retains the source IDs. A single-trace batch keeps the original IDs.
 

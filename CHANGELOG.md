@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.5.0
+
+- Add `audit_reward_hacking` and `aeh check-reward-hacking` for nine kinds of evidence in candidate patches, responses and scores. Reports include item IDs, slice-level false-pass rates and Spearman length correlation.
+- Verify saved reports against the original artifacts and policy with `--verify-report`. All 2,976 release tests passed, including 272 frozen Candidate A cases and 244 Candidate B cases for TEX #22.
+- Export 19 Draft 2020-12 schemas, including `EvalCandidateArtifact`, `RewardHackingPolicy` and `RewardHackingReport`. The 16 earlier schema files retain their published bytes.
+- Add benchmark scenario 15. Its four candidates yield all nine finding kinds, one flagged candidate and one false pass among four known oracle outcomes. Both benchmark entry points check the release digest.
+
 ## v1.4.0
 
 - Audit reference and evaluation splits with `aeh check-contamination`. Reports identify leaked items and quantify the change in pass rate after removing them.

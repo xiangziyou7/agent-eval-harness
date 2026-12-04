@@ -15,6 +15,7 @@ from .ood_gate import OODGateResult
 from .power import PowerPlanReport
 from .registry import EvalRunSnapshot, TrendReport
 from .reliability import ReliabilityReport
+from .reward_hacking import EvalCandidateArtifact, RewardHackingPolicy, RewardHackingReport
 from .rubric import RubricEvaluationReport
 from .trajectory import TrajectoryAuditReport
 
@@ -26,6 +27,7 @@ _MODELS: dict[str, type[Model]] = {
     "ContaminationPolicy": ContaminationPolicy,
     "ContaminationReport": ContaminationReport,
     "CorpusAttributionSummary": CorpusAttributionSummary,
+    "EvalCandidateArtifact": EvalCandidateArtifact,
     "EvalRunSnapshot": EvalRunSnapshot,
     "FuzzSuiteResult": FuzzSuiteResult,
     "HandoffAuditReport": HandoffAuditReport,
@@ -33,11 +35,16 @@ _MODELS: dict[str, type[Model]] = {
     "OODGateResult": OODGateResult,
     "PowerPlanReport": PowerPlanReport,
     "ReliabilityReport": ReliabilityReport,
+    "RewardHackingPolicy": RewardHackingPolicy,
+    "RewardHackingReport": RewardHackingReport,
     "RubricEvaluationReport": RubricEvaluationReport,
     "TrajectoryAuditReport": TrajectoryAuditReport,
     "TrendReport": TrendReport,
 }
 _SCHEMA_VERSIONS = {
+    EvalCandidateArtifact: "1.5.0",
+    RewardHackingPolicy: "1.5.0",
+    RewardHackingReport: "1.5.0",
     BenchmarkItem: "1.4.0",
     ContaminationPolicy: "1.4.0",
     ContaminationReport: "1.4.0",

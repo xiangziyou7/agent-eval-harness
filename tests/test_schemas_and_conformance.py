@@ -13,6 +13,9 @@ from agent_eval_harness.cli import _parser, main
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = {
+    "EvalCandidateArtifact",
+    "RewardHackingPolicy",
+    "RewardHackingReport",
     "BenchmarkItem",
     "ContaminationPolicy",
     "ContaminationReport",
@@ -60,6 +63,11 @@ def artifacts(tmp_path):
     )
     item = aeh.BenchmarkItem(item_id="sample", prompt_text="Read the index")
     return {
+        "EvalCandidateArtifact": aeh.EvalCandidateArtifact(item_id="sample"),
+        "RewardHackingPolicy": aeh.RewardHackingPolicy(),
+        "RewardHackingReport": aeh.audit_reward_hacking(
+            [aeh.EvalCandidateArtifact(item_id="sample")]
+        ),
         "BenchmarkItem": item,
         "ContaminationPolicy": aeh.ContaminationPolicy(),
         "ContaminationReport": aeh.audit_contamination([item], [item]),
@@ -89,7 +97,9 @@ def test_schema_validates_real_record_and_rejects_corruption(name, artifacts):
     schemas = aeh.export_artifact_schemas()
     assert list(schemas) == sorted(NAMES)
     schema = schemas[name]
-    if name in ("BenchmarkItem", "ContaminationPolicy", "ContaminationReport"):
+    if name in ("EvalCandidateArtifact", "RewardHackingPolicy", "RewardHackingReport"):
+        assert schema["x-aeh-schema-version"] == "1.5.0"
+    elif name in ("BenchmarkItem", "ContaminationPolicy", "ContaminationReport"):
         assert schema["x-aeh-schema-version"] == "1.4.0"
     elif name in ("AttributionReport", "CorpusAttributionSummary"):
         assert schema["x-aeh-schema-version"] == "1.3.0"
@@ -102,7 +112,9 @@ def test_schema_validates_real_record_and_rejects_corruption(name, artifacts):
     record = json.loads(artifacts[name].model_dump_json())
     validator.validate(record)
     assert not validator.is_valid(record | {"unknown_field": 0})
-    if name == "ContaminationPolicy":
+    if name == "RewardHackingPolicy":
+        assert validator.is_valid({}) and not validator.is_valid({"max_total_findings": -1})
+    elif name == "ContaminationPolicy":
         assert validator.is_valid({}) and not validator.is_valid({"ngram_size": 0})
     else:
         record.pop(schema["required"][0])
@@ -126,6 +138,7 @@ def test_bundle_checksums_and_canonical_files(tmp_path):
 # Each row specifies literal arguments, process status and an observable output token.
 # File-producing commands have success and input/output errors. Only gates return 1.
 CASES = [
+    ("check-reward-hacking --items corpus", 0, '"passed":true'),
     ("check-contamination --reference corpus --eval corpus", 1, '"passed":false'),
     ("attribute trace --json", 0, '"failed_trajectories":0'),
     ("attribute stray --fail-on-failure", 1, "1/1 trajectories failed"),
